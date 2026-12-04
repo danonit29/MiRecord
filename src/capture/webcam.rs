@@ -1,0 +1,269 @@
+use crossbeam_channel::Sender;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Media::MediaFoundation::{
+    IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader, MFCreateAttributes,
+    MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
+    MFShutdown, MFStartup, MFVideoFormat_RGB32, MFSTARTUP_NOSOCKET,
+    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+};
+
+#[derive(Clone, Debug)]
+pub struct WebcamDevice {
+    pub name: String,
+    pub index: usize,
+}
+
+#[derive(Clone)]
+pub struct WebcamFrame {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// Liệt kê danh sách thiết bị Webcam trên máy thông qua Windows Media Foundation.
+pub fn list_webcams() -> Vec<WebcamDevice> {
+    let mut devices = Vec::new();
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        if MFStartup(MF_VERSION_COMPAT, MFSTARTUP_NOSOCKET).is_err() {
+            if com_ok {
+                CoUninitialize();
+            }
+            return devices;
+        }
+
+        let mut attrs: Option<IMFAttributes> = None;
+        if MFCreateAttributes(&mut attrs, 1).is_ok() {
+            if let Some(attrs) = attrs {
+                let _ = attrs.SetGUID(
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+                );
+                let mut pp_devices: *mut Option<windows::Win32::Media::MediaFoundation::IMFActivate> =
+                    std::ptr::null_mut();
+                let mut count: u32 = 0;
+                if MFEnumDeviceSources(&attrs, &mut pp_devices, &mut count).is_ok()
+                    && !pp_devices.is_null()
+                {
+                    let slice = std::slice::from_raw_parts(pp_devices, count as usize);
+                    for (idx, activate_opt) in slice.iter().enumerate() {
+                        if let Some(act) = activate_opt {
+                            let mut name_ptr = PWSTR::null();
+                            let mut name_len = 0u32;
+                            let name = if act
+                                .GetAllocatedString(
+                                    &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+                                    &mut name_ptr,
+                                    &mut name_len,
+                                )
+                                .is_ok()
+                                && !name_ptr.is_null()
+                            {
+                                let s = PCWSTR(name_ptr.0).to_string().unwrap_or_else(|_| {
+                                    format!("Camera {}", idx + 1)
+                                });
+                                CoTaskMemFree(Some(name_ptr.0 as *const _));
+                                s
+                            } else {
+                                format!("Camera {}", idx + 1)
+                            };
+                            devices.push(WebcamDevice { name, index: idx });
+                        }
+                    }
+                    CoTaskMemFree(Some(pp_devices as *const _));
+                }
+            }
+        }
+
+        let _ = MFShutdown();
+        if com_ok {
+            CoUninitialize();
+        }
+    }
+    devices
+}
+
+const MF_VERSION_COMPAT: u32 = windows::Win32::Media::MediaFoundation::MF_VERSION;
+
+pub struct WebcamRunner {
+    stop_flag: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl WebcamRunner {
+    pub fn start(
+        device_index: usize,
+        tx: Sender<Result<WebcamFrame, String>>,
+    ) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+
+        let handle = thread::spawn(move || {
+            if let Err(err) = run_webcam_loop(device_index, &stop_clone, &tx) {
+                let _ = tx.try_send(Err(err));
+            }
+        });
+
+        Self {
+            stop_flag,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for WebcamRunner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_webcam_loop(
+    device_index: usize,
+    stop_flag: &AtomicBool,
+    tx: &Sender<Result<WebcamFrame, String>>,
+) -> Result<(), String> {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        MFStartup(MF_VERSION_COMPAT, MFSTARTUP_NOSOCKET)
+            .map_err(|e| format!("MFStartup webcam lỗi: {}", e))?;
+
+        let result = (|| -> Result<(), String> {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 1)
+                .map_err(|e| format!("MFCreateAttributes webcam lỗi: {}", e))?;
+            let attrs = attrs.ok_or_else(|| "Thiếu IMFAttributes webcam".to_string())?;
+            attrs
+                .SetGUID(
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+                )
+                .map_err(|e| format!("SetGUID vidcap lỗi: {}", e))?;
+
+            let mut pp_devices: *mut Option<windows::Win32::Media::MediaFoundation::IMFActivate> =
+                std::ptr::null_mut();
+            let mut count: u32 = 0;
+            MFEnumDeviceSources(&attrs, &mut pp_devices, &mut count)
+                .map_err(|e| format!("MFEnumDeviceSources lỗi: {}", e))?;
+
+            if pp_devices.is_null() || count == 0 {
+                return Err("Không tìm thấy thiết bị Webcam".to_string());
+            }
+
+            let slice = std::slice::from_raw_parts(pp_devices, count as usize);
+            let idx = device_index.min((count - 1) as usize);
+            let source: IMFMediaSource = slice[idx]
+                .as_ref()
+                .ok_or_else(|| "Không mở được thiết bị Webcam".to_string())?
+                .ActivateObject()
+                .map_err(|e| format!("ActivateObject webcam lỗi: {}", e))?;
+
+            // Ghi nhận symbolic link nếu cần debug sau này
+            let _ = &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK;
+            CoTaskMemFree(Some(pp_devices as *const _));
+
+            let mut reader_attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut reader_attrs, 1)
+                .map_err(|e| format!("Tạo reader attrs lỗi: {}", e))?;
+            if let Some(ra) = reader_attrs.as_ref() {
+                let _ = ra.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+            }
+
+            let reader: IMFSourceReader =
+                MFCreateSourceReaderFromMediaSource(&source, reader_attrs.as_ref())
+                    .map_err(|e| format!("MFCreateSourceReaderFromMediaSource lỗi: {}", e))?;
+
+            let rgb_type: IMFMediaType =
+                MFCreateMediaType().map_err(|e| format!("Tạo RGB32 MediaType lỗi: {}", e))?;
+            let _ = rgb_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            let _ = rgb_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+            let _ = reader.SetCurrentMediaType(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                None,
+                &rgb_type,
+            );
+
+            let current_type = reader
+                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+                .map_err(|e| format!("GetCurrentMediaType webcam lỗi: {}", e))?;
+            let frame_size = current_type
+                .GetUINT64(&MF_MT_FRAME_SIZE)
+                .map_err(|e| format!("Lấy độ phân giải webcam lỗi: {}", e))?;
+            let width = (frame_size >> 32) as usize;
+            let height = (frame_size & 0xFFFF_FFFF) as usize;
+
+            while !stop_flag.load(Ordering::Acquire) {
+                let mut stream_flags = 0u32;
+                let mut sample = None;
+                let read_res = reader.ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut stream_flags),
+                    None,
+                    Some(&mut sample),
+                );
+                if read_res.is_err() {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+
+                if let Some(sample) = sample {
+                    if let Ok(buffer) = sample.ConvertToContiguousBuffer() {
+                        let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                        let mut cur_len: u32 = 0;
+                        if buffer
+                            .Lock(&mut data_ptr, None, Some(&mut cur_len))
+                            .is_ok()
+                        {
+                            let expected = width * height * 4;
+                            if (cur_len as usize) >= expected && !data_ptr.is_null() {
+                                let bgra = std::slice::from_raw_parts(data_ptr, expected);
+                                let mut rgba = vec![0u8; expected];
+                                for i in (0..expected).step_by(4) {
+                                    rgba[i] = bgra[i + 2];
+                                    rgba[i + 1] = bgra[i + 1];
+                                    rgba[i + 2] = bgra[i];
+                                    rgba[i + 3] = 255;
+                                }
+                                let _ = tx.try_send(Ok(WebcamFrame {
+                                    width,
+                                    height,
+                                    rgba,
+                                }));
+                            }
+                            let _ = buffer.Unlock();
+                        }
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+
+            let _ = source.Shutdown();
+            Ok(())
+        })();
+
+        let _ = MFShutdown();
+        if com_ok {
+            CoUninitialize();
+        }
+        result
+    }
+}
