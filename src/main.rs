@@ -15,7 +15,7 @@ use egui::{Pos2, Vec2, ViewportBuilder};
 
 fn main() -> eframe::Result<()> {
     let (screen_w, _) = get_primary_screen_size();
-    let toolbar_w = 396.0;
+    let toolbar_w = 424.0;
     let toolbar_h = 48.0;
     let start_x = ((screen_w as f32 - toolbar_w) * 0.5).max(20.0);
 

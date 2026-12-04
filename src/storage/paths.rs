@@ -16,7 +16,7 @@ pub fn get_output_dir() -> Result<PathBuf, String> {
 
     let target_dir = base_videos.join("MiRecorder");
     fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Không thể tạo thư mục lưu video {:?}: {}", target_dir, e))?;
+        .map_err(|e| format!("Failed to create output folder {:?}: {}", target_dir, e))?;
     Ok(target_dir)
 }
 

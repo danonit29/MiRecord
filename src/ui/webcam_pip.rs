@@ -78,12 +78,12 @@ pub fn show_webcam_pip_viewport(
                 }
                 WebcamUiStatus::Loading => {
                     ui.centered_and_justified(|ui| {
-                        ui.colored_label(Color32::LIGHT_GRAY, "Đang mở Webcam...");
+                        ui.colored_label(Color32::LIGHT_GRAY, "Starting webcam...");
                     });
                 }
                 WebcamUiStatus::Empty => {
                     ui.centered_and_justified(|ui| {
-                        ui.colored_label(Color32::LIGHT_GRAY, "Không có Webcam");
+                        ui.colored_label(Color32::LIGHT_GRAY, "No webcam found");
                     });
                 }
                 WebcamUiStatus::Error(msg) => {

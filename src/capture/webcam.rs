@@ -142,55 +142,54 @@ fn run_webcam_loop(
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         MFStartup(MF_VERSION_COMPAT, MFSTARTUP_NOSOCKET)
-            .map_err(|e| format!("MFStartup webcam lỗi: {}", e))?;
+            .map_err(|e| format!("MFStartup webcam failed: {}", e))?;
 
         let result = (|| -> Result<(), String> {
             let mut attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attrs, 1)
-                .map_err(|e| format!("MFCreateAttributes webcam lỗi: {}", e))?;
-            let attrs = attrs.ok_or_else(|| "Thiếu IMFAttributes webcam".to_string())?;
+                .map_err(|e| format!("MFCreateAttributes webcam failed: {}", e))?;
+            let attrs = attrs.ok_or_else(|| "Missing webcam IMFAttributes".to_string())?;
             attrs
                 .SetGUID(
                     &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
                     &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
                 )
-                .map_err(|e| format!("SetGUID vidcap lỗi: {}", e))?;
+                .map_err(|e| format!("SetGUID vidcap failed: {}", e))?;
 
             let mut pp_devices: *mut Option<windows::Win32::Media::MediaFoundation::IMFActivate> =
                 std::ptr::null_mut();
             let mut count: u32 = 0;
             MFEnumDeviceSources(&attrs, &mut pp_devices, &mut count)
-                .map_err(|e| format!("MFEnumDeviceSources lỗi: {}", e))?;
+                .map_err(|e| format!("MFEnumDeviceSources failed: {}", e))?;
 
             if pp_devices.is_null() || count == 0 {
-                return Err("Không tìm thấy thiết bị Webcam".to_string());
+                return Err("No webcam device found".to_string());
             }
 
             let slice = std::slice::from_raw_parts(pp_devices, count as usize);
             let idx = device_index.min((count - 1) as usize);
             let source: IMFMediaSource = slice[idx]
                 .as_ref()
-                .ok_or_else(|| "Không mở được thiết bị Webcam".to_string())?
+                .ok_or_else(|| "Failed to open webcam device".to_string())?
                 .ActivateObject()
-                .map_err(|e| format!("ActivateObject webcam lỗi: {}", e))?;
+                .map_err(|e| format!("ActivateObject webcam failed: {}", e))?;
 
-            // Ghi nhận symbolic link nếu cần debug sau này
             let _ = &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK;
             CoTaskMemFree(Some(pp_devices as *const _));
 
             let mut reader_attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut reader_attrs, 1)
-                .map_err(|e| format!("Tạo reader attrs lỗi: {}", e))?;
+                .map_err(|e| format!("Create reader attrs failed: {}", e))?;
             if let Some(ra) = reader_attrs.as_ref() {
                 let _ = ra.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
             }
 
             let reader: IMFSourceReader =
                 MFCreateSourceReaderFromMediaSource(&source, reader_attrs.as_ref())
-                    .map_err(|e| format!("MFCreateSourceReaderFromMediaSource lỗi: {}", e))?;
+                    .map_err(|e| format!("MFCreateSourceReaderFromMediaSource failed: {}", e))?;
 
             let rgb_type: IMFMediaType =
-                MFCreateMediaType().map_err(|e| format!("Tạo RGB32 MediaType lỗi: {}", e))?;
+                MFCreateMediaType().map_err(|e| format!("Create RGB32 MediaType failed: {}", e))?;
             let _ = rgb_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
             let _ = rgb_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
             let _ = reader.SetCurrentMediaType(
@@ -201,10 +200,10 @@ fn run_webcam_loop(
 
             let current_type = reader
                 .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
-                .map_err(|e| format!("GetCurrentMediaType webcam lỗi: {}", e))?;
+                .map_err(|e| format!("GetCurrentMediaType webcam failed: {}", e))?;
             let frame_size = current_type
                 .GetUINT64(&MF_MT_FRAME_SIZE)
-                .map_err(|e| format!("Lấy độ phân giải webcam lỗi: {}", e))?;
+                .map_err(|e| format!("Get webcam resolution failed: {}", e))?;
             let width = (frame_size >> 32) as usize;
             let height = (frame_size & 0xFFFF_FFFF) as usize;
 

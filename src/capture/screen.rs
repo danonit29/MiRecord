@@ -147,7 +147,7 @@ impl ScreenCapturer {
         unsafe {
             let hdc_screen = GetDC(None);
             if hdc_screen.is_invalid() {
-                return Err("GDI GetDC(None) thất bại".to_string());
+                return Err("GDI GetDC(None) failed".to_string());
             }
             let hdc_mem = CreateCompatibleDC(hdc_screen);
             let hbitmap = CreateCompatibleBitmap(hdc_screen, self.width as i32, self.height as i32);

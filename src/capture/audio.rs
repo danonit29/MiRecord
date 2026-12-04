@@ -31,7 +31,7 @@ impl WasapiCapture {
 
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(|e| format!("Tạo IMMDeviceEnumerator lỗi: {}", e))?;
+                    .map_err(|e| format!("Failed to create IMMDeviceEnumerator: {}", e))?;
 
             let flow = match kind {
                 AudioSourceKind::SystemLoopback => eRender,
@@ -40,11 +40,11 @@ impl WasapiCapture {
 
             let device = enumerator
                 .GetDefaultAudioEndpoint(flow, eConsole)
-                .map_err(|e| format!("Không tìm thấy thiết bị âm thanh mặc định: {}", e))?;
+                .map_err(|e| format!("Default audio device not found: {}", e))?;
 
             let audio_client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
-                .map_err(|e| format!("Activate IAudioClient lỗi: {}", e))?;
+                .map_err(|e| format!("Activate IAudioClient failed: {}", e))?;
 
             let block_align = (AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8)) as u16;
             let wave_format = WAVEFORMATEX {
@@ -73,15 +73,15 @@ impl WasapiCapture {
                     &wave_format,
                     None,
                 )
-                .map_err(|e| format!("IAudioClient::Initialize lỗi: {}", e))?;
+                .map_err(|e| format!("IAudioClient::Initialize failed: {}", e))?;
 
             let capture_client: IAudioCaptureClient = audio_client
                 .GetService()
-                .map_err(|e| format!("Lấy IAudioCaptureClient lỗi: {}", e))?;
+                .map_err(|e| format!("Get IAudioCaptureClient failed: {}", e))?;
 
             audio_client
                 .Start()
-                .map_err(|e| format!("IAudioClient::Start lỗi: {}", e))?;
+                .map_err(|e| format!("IAudioClient::Start failed: {}", e))?;
 
             Ok(Self {
                 audio_client,

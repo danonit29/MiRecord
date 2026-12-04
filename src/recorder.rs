@@ -1,4 +1,4 @@
-use crate::audio_dsp::mixer::AudioMixer;
+use crate::audio_dsp::mixer::{AudioControlParams, AudioMixer};
 use crate::capture::screen::ScreenCapturer;
 use crate::encoder::clock::MasterClock;
 use crate::encoder::mf_sink::MfMp4Sink;
@@ -28,10 +28,7 @@ pub struct RecordingSession {
 }
 
 impl RecordingSession {
-    pub fn start(
-        system_audio_enabled: Arc<AtomicBool>,
-        mic_enabled: Arc<AtomicBool>,
-    ) -> Result<Self, String> {
+    pub fn start(audio_params: Arc<AudioControlParams>) -> Result<Self, String> {
         let output_path = generate_output_file_path()?;
         let capturer = ScreenCapturer::new()?;
         let width = capturer.width;
@@ -121,9 +118,7 @@ impl RecordingSession {
             while !stop_a.load(Ordering::Acquire) {
                 let tick_start = Instant::now();
                 if let Some(pts) = clock_a.pts_100ns() {
-                    let sys_on = system_audio_enabled.load(Ordering::Acquire);
-                    let mic_on = mic_enabled.load(Ordering::Acquire);
-                    let pcm = mixer.mix_chunk_bytes(sys_on, mic_on);
+                    let pcm = mixer.mix_chunk_bytes(&audio_params);
                     let _ = tx_audio.try_send(MediaPacket::Audio {
                         pcm,
                         pts_100ns: pts,
@@ -181,10 +176,10 @@ impl RecordingSession {
         if let Some(eh) = self.encoder_handle.take() {
             match eh.join() {
                 Ok(res) => res,
-                Err(_) => Err("Luồng mã hóa video gặp sự cố khi đóng file".to_string()),
+                Err(_) => Err("Video encoder thread panicked while finalizing file".to_string()),
             }
         } else {
-            Err("Không tìm thấy luồng mã hóa".to_string())
+            Err("Encoder thread handle missing".to_string())
         }
     }
 }

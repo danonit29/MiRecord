@@ -1,27 +1,38 @@
+use crate::audio_dsp::mixer::AudioControlParams;
 use crate::capture::webcam::{list_webcams, WebcamDevice, WebcamFrame, WebcamRunner};
 use crate::platform::win32::{
     exclude_window_from_capture_by_title, get_primary_screen_size, minimize_window_by_title,
 };
 use crate::recorder::RecordingSession;
 use crate::ui::annotation::{show_annotation_viewport, AnnotationState};
-use crate::ui::toolbar::{render_toolbar, ToolbarViewState};
+use crate::ui::countdown::{show_countdown_viewport, CountdownAction};
+use crate::ui::toolbar::{
+    render_toolbar, show_settings_popover, ActivePopover, ToolbarViewState,
+};
 use crate::ui::webcam_pip::{show_webcam_pip_viewport, WebcamPipState, WebcamUiStatus};
 use crossbeam_channel::{bounded, Receiver};
 use egui::{Color32, Stroke};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const TOOLBAR_WINDOW_TITLE: &str = "MiRecorder";
+const COUNTDOWN_DURATION_SECS: f32 = 3.0;
 
 pub struct MiRecorderApp {
     session: Option<RecordingSession>,
+    countdown_started_at: Option<Instant>,
+    pending_start_after_countdown: bool,
+
     system_audio_on: bool,
+    system_volume: f32,
     mic_on: bool,
-    system_audio_flag: Arc<AtomicBool>,
-    mic_flag: Arc<AtomicBool>,
+    mic_gain: f32,
+    mic_far_field_boost: bool,
+    audio_params: Arc<AudioControlParams>,
+
     webcam_on: bool,
     annotation_on: bool,
+    active_popover: Option<ActivePopover>,
 
     webcams: Vec<WebcamDevice>,
     selected_webcam: usize,
@@ -39,14 +50,33 @@ impl MiRecorderApp {
     pub fn new() -> Self {
         let (sw, sh) = get_primary_screen_size();
         let webcams = list_webcams();
+        let system_audio_on = true;
+        let system_volume = 1.0_f32;
+        let mic_on = true;
+        let mic_gain = 1.5_f32;
+        let mic_far_field_boost = true;
+
+        let audio_params = Arc::new(AudioControlParams::new(
+            system_audio_on,
+            mic_on,
+            system_volume,
+            mic_gain,
+            mic_far_field_boost,
+        ));
+
         Self {
             session: None,
-            system_audio_on: true,
-            mic_on: true,
-            system_audio_flag: Arc::new(AtomicBool::new(true)),
-            mic_flag: Arc::new(AtomicBool::new(true)),
+            countdown_started_at: None,
+            pending_start_after_countdown: false,
+            system_audio_on,
+            system_volume,
+            mic_on,
+            mic_gain,
+            mic_far_field_boost,
+            audio_params,
             webcam_on: false,
             annotation_on: false,
+            active_popover: None,
             webcams,
             selected_webcam: 0,
             webcam_runner: None,
@@ -59,33 +89,39 @@ impl MiRecorderApp {
         }
     }
 
-    fn start_recording(&mut self) {
-        self.system_audio_flag
-            .store(self.system_audio_on, Ordering::Release);
-        self.mic_flag.store(self.mic_on, Ordering::Release);
+    fn sync_audio_params(&self) {
+        self.audio_params.update(
+            self.system_audio_on,
+            self.mic_on,
+            self.system_volume,
+            self.mic_gain,
+            self.mic_far_field_boost,
+        );
+    }
 
-        match RecordingSession::start(
-            Arc::clone(&self.system_audio_flag),
-            Arc::clone(&self.mic_flag),
-        ) {
+    fn start_recording(&mut self) {
+        self.sync_audio_params();
+        match RecordingSession::start(Arc::clone(&self.audio_params)) {
             Ok(sess) => {
                 self.session = Some(sess);
                 self.last_status = None;
             }
             Err(err) => {
-                self.last_status = Some(format!("Lỗi bắt đầu quay: {}", err));
+                self.last_status = Some(format!("Record error: {}", err));
             }
         }
     }
 
     fn stop_recording(&mut self) {
+        self.countdown_started_at = None;
+        self.pending_start_after_countdown = false;
         if let Some(sess) = self.session.take() {
             match sess.stop_and_save() {
                 Ok(saved_path) => {
-                    self.last_status = Some(format!("Đã lưu: {}", saved_path.display()));
+                    self.last_status = Some(format!("Saved: {}", saved_path.display()));
                 }
                 Err(err) => {
-                    self.last_status = Some(format!("Lỗi lưu video: {}", err));
+                    self.last_status = Some(format!("Save error: {}", err));
                 }
             }
         }
@@ -132,19 +168,23 @@ impl Drop for MiRecorderApp {
 
 impl eframe::App for MiRecorderApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Ẩn thanh Toolbar khỏi video quay ngay khi HWND sẵn sàng
+        // Exclude toolbar window from screen capture so it never appears in recorded video
         if !self.capture_excluded_applied {
             if exclude_window_from_capture_by_title(TOOLBAR_WINDOW_TITLE) {
                 self.capture_excluded_applied = true;
             }
         }
 
-        // Cập nhật trạng thái mute/unmute tức thời cho luồng audio
-        self.system_audio_flag
-            .store(self.system_audio_on, Ordering::Release);
-        self.mic_flag.store(self.mic_on, Ordering::Release);
+        // Start recording on the clean frame right after the countdown viewport closes
+        if self.pending_start_after_countdown {
+            self.pending_start_after_countdown = false;
+            self.start_recording();
+        }
 
-        // Nhận khung hình mới từ luồng Webcam nếu đang bật
+        // Live-update audio volumes, mute flags, and Far-Field Boost
+        self.sync_audio_params();
+
+        // Pull latest webcam frame if active
         if let Some(rx) = &self.webcam_rx {
             while let Ok(res) = rx.try_recv() {
                 match res {
@@ -165,11 +205,14 @@ impl eframe::App for MiRecorderApp {
             .as_ref()
             .map(|s| s.is_paused())
             .unwrap_or(false);
+        let is_counting_down = self.countdown_started_at.is_some();
         let elapsed_secs = self
             .session
             .as_ref()
             .map(|s| s.elapsed_seconds())
             .unwrap_or(0);
+
+        let toolbar_outer_rect = ctx.input(|i| i.viewport().outer_rect);
 
         let panel_frame = egui::Frame::none()
             .fill(Color32::WHITE)
@@ -182,13 +225,16 @@ impl eframe::App for MiRecorderApp {
                 let mut view_state = ToolbarViewState {
                     is_recording,
                     is_paused,
+                    is_counting_down,
                     elapsed_secs,
                     system_audio_on: &mut self.system_audio_on,
+                    system_volume: &mut self.system_volume,
                     mic_on: &mut self.mic_on,
+                    mic_gain: &mut self.mic_gain,
+                    mic_far_field_boost: &mut self.mic_far_field_boost,
                     webcam_on: &mut self.webcam_on,
                     annotation_on: &mut self.annotation_on,
-                    webcams: &self.webcams,
-                    selected_webcam: &mut self.selected_webcam,
+                    active_popover: &mut self.active_popover,
                 };
                 let act = render_toolbar(ui, &mut view_state);
 
@@ -202,8 +248,11 @@ impl eframe::App for MiRecorderApp {
             .inner;
 
         if actions.toggle_record_or_pause {
-            if !is_recording {
-                self.start_recording();
+            if is_counting_down {
+                self.countdown_started_at = None;
+            } else if !is_recording {
+                self.active_popover = None;
+                self.countdown_started_at = Some(Instant::now());
             } else if let Some(sess) = &self.session {
                 if sess.is_paused() {
                     sess.resume();
@@ -225,18 +274,52 @@ impl eframe::App for MiRecorderApp {
             self.sync_webcam_state();
         }
 
-        if let Some(new_idx) = actions.switch_webcam {
+        if actions.minimize {
+            self.active_popover = None;
+            minimize_window_by_title(TOOLBAR_WINDOW_TITLE);
+        }
+
+        // Settings popover (System Volume / Mic Gain & Boost / Webcam Selector)
+        let pop_res = show_settings_popover(
+            ctx,
+            &mut self.active_popover,
+            toolbar_outer_rect,
+            &mut self.system_audio_on,
+            &mut self.system_volume,
+            &mut self.mic_on,
+            &mut self.mic_gain,
+            &mut self.mic_far_field_boost,
+            &self.webcams,
+            &mut self.selected_webcam,
+        );
+        if let Some(new_idx) = pop_res.switch_webcam {
             self.selected_webcam = new_idx;
             if self.webcam_on {
                 self.sync_webcam_state();
             }
         }
 
-        if actions.minimize {
-            minimize_window_by_title(TOOLBAR_WINDOW_TITLE);
+        // 3 - 2 - 1 centered countdown viewport before recording starts
+        if let Some(started) = self.countdown_started_at {
+            let elapsed = started.elapsed().as_secs_f32();
+            if elapsed >= COUNTDOWN_DURATION_SECS {
+                self.countdown_started_at = None;
+                self.pending_start_after_countdown = true;
+            } else {
+                let remaining = COUNTDOWN_DURATION_SECS - elapsed;
+                let cd_act = show_countdown_viewport(
+                    ctx,
+                    remaining,
+                    self.screen_size.0,
+                    self.screen_size.1,
+                );
+                if matches!(cd_act, CountdownAction::Cancelled) {
+                    self.countdown_started_at = None;
+                }
+            }
         }
 
-        // Hiển thị lớp phủ vẽ bút & cửa sổ Webcam PiP (nếu đang bật)
+        // Screen annotation overlay & Webcam PiP (visible in recording)
         show_annotation_viewport(
             ctx,
             &mut self.annotation_on,
@@ -253,7 +336,9 @@ impl eframe::App for MiRecorderApp {
             self.screen_size.1,
         );
 
-        if is_recording || self.webcam_on {
+        if self.countdown_started_at.is_some() || self.pending_start_after_countdown {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if is_recording || self.webcam_on || self.active_popover.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
