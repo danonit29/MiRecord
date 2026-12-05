@@ -1,30 +1,31 @@
 # MiRecord
 
-**MiRecord** là phần mềm quay màn hình siêu nhẹ viết hoàn toàn bằng **Pure Rust** dành cho Windows, tập trung vào trải nghiệm mở lên là quay ngay và tự động lưu vào `%USERPROFILE%\Videos\MiRecord`.
+**MiRecord** is an ultra-lightweight screen recorder for Windows written entirely in **Pure Rust**, focused on instant launch-and-record simplicity with automatic saving to `%USERPROFILE%\Videos\MiRecord`.
 
-## Tính năng chính
-- **Quay màn hình 60 FPS & Tối ưu dung lượng (VBR):**
-  - Bắt hình qua DXGI Desktop Duplication (tự fallback GDI), hiển thị con trỏ chuột hệ thống thật trong video.
-  - Hỗ trợ **Quality-Based VBR** (`ICodecAPI`) với 3 mức `Compact (Small File)`, **`Auto (Adaptive)`** *(mặc định — tự điều chỉnh theo độ phân giải, FPS và Codec)*, và `High (Ultra Crisp)`.
-  - Tự động dò phần cứng (`MFTEnumEx`) hỗ trợ chọn **Encoding Engine** (`Auto / GPU / CPU`) và **Video Codec** (`H.264`, `HEVC`, `AV1`) + `30/60 FPS`.
-- **3 Chế độ quay (`Recording Mode`):**
-  - **Full Screen** *(mặc định)*: Quay toàn màn hình.
-  - **Window:** Hiển thị danh sách cửa sổ đang mở, chọn để tô khung xanh dương và bấm quay (tự bám tọa độ cửa sổ theo thời gian thực).
-  - **Custom Region:** Kéo chọn vùng tùy ý, giữ khung tô xanh dương chờ bấm quay.
-- **Context Menu chuột phải Direct2D:**
-  - Chuột phải lên thanh toolbar để mở menu cài đặt nhanh (`Start/Pause/Resume/Stop`, `Open Output Folder`, `Recent Recordings`, `Recording Mode`, `Encoding Engine`, `Video Quality`, `Drawing Tools`, `Always on Top`, `About MiRecord v1.0`, `Exit`).
-  - Popover cài đặt Audio/Mic/Webcam tự động lật lên trên khi thanh công cụ đặt gần đáy màn hình.
+## Key Features
+- **Crisp 60 FPS Screen Recording & Smart Size Optimization (VBR):**
+  - Captures via DXGI Desktop Duplication (with automatic GDI fallback) and preserves the real system mouse cursor in recordings.
+  - Supports **Quality-Based VBR** (`ICodecAPI`) with 3 presets: `Compact (Small File)`, **`Auto (Adaptive)`** *(default — automatically adapts to resolution, FPS, and codec)*, and `High (Ultra Crisp)`.
+  - Automatically probes hardware encoders (`MFTEnumEx`) to support **Encoding Engine** (`Auto / GPU / CPU`), **Video Codec** (`H.264`, `HEVC`, `AV1`), and `30/60 FPS`.
+- **3 Recording Modes:**
+  - **Full Screen** *(default)*: Records the entire primary display.
+  - **Window:** Lists open windows in the context menu; selecting one highlights it with a blue frame and tracks its coordinates in real time.
+  - **Custom Region:** Drag to select any screen region, keeping a blue highlight frame ready until you hit Record.
+- **Direct2D Right-Click Context Menu:**
+  - Right-click the floating toolbar for quick controls (`Start/Pause/Resume/Stop`, `Open Output Folder`, `Recent Recordings`, `Recording Mode`, `Encoding Engine`, `Video Quality`, `Drawing Tools`, `Always on Top`, `About MiRecord v1.0`, `Exit`).
+  - Audio/Mic/Webcam popovers automatically flip upward when the toolbar is positioned near the bottom of the screen.
 - **Object-Based Vector Drawing Engine (Live Draw):**
-  - Vẽ chú thích trực tiếp bằng Direct2D (`Select`, `Pen`, `Highlighter`, `Arrow`, `Line`, `Rectangle`, `Ellipse`), hỗ trợ chọn/di chuyển đối tượng và `Undo / Redo` theo Command Pattern (`Ctrl+Z`, `Ctrl+Y`, `Delete`, phím `1–7`, `ESC`).
-- **Camera Engine cửa sổ riêng độc lập (Direct2D GPU):**
-  - Tách thành cửa sổ riêng hiện trên Taskbar/`Alt+Tab` với nút Thu nhỏ (`—`) và Đóng (`×`) khi rê chuột.
-  - Render bằng `ID2D1HwndRenderTarget` + `ID2D1Bitmap` (GPU scaling), truyền thẳng `BGRA`, lật gương bằng `Matrix3x2` và bật `MF_LOW_LATENCY` giúp phóng to mượt không trễ, không chớp.
-- **Thu âm thanh hệ thống & Micro:** WASAPI Loopback + Microphone kèm Silence Padding chống lệch tiếng (A/V sync), chỉnh âm lượng màn hình (`0%–200%`), chỉnh độ nhạy Mic (`0%–400%`) và **Far-Field Voice Boost**.
-- **Tự động lưu:** Xuất file `.mp4` an toàn (ghi qua file tạm rồi atomic rename) vào `%USERPROFILE%\Videos\MiRecord\MiRecord_YYYY-MM-DD_HH-MM-SS.mp4`.
+  - Draw annotations directly on screen via Direct2D (`Select`, `Pen`, `Highlighter`, `Arrow`, `Line`, `Rectangle`, `Ellipse`) with object selection/moving and Command-Pattern `Undo / Redo` (`Ctrl+Z`, `Ctrl+Y`, `Delete`, keys `1–7`, `ESC`).
+- **Standalone GPU-Accelerated Webcam Window (Direct2D):**
+  - Opens as an independent window on the Taskbar and `Alt+Tab` with hover Minimize (`—`) and Close (`×`) controls.
+  - Rendered using `ID2D1HwndRenderTarget` + `ID2D1Bitmap` (GPU scaling), zero-copy `BGRA` frames, `Matrix3x2` GPU mirroring, and `MF_LOW_LATENCY` for smooth, flicker-free resizing.
+- **System Audio & Microphone:**
+  - WASAPI Loopback + Microphone mixing with continuous sample-based PTS (`48 kHz` Stereo AAC), jitter pre-buffering, per-source gain sliders, and **Far-Field Voice Boost**.
+- **Safe Auto-Save:** Writes to a temporary file and atomically renames to `%USERPROFILE%\Videos\MiRecord\MiRecord_YYYY-MM-DD_HH-MM-SS.mp4`.
 
-## Build & Chạy
+## Build & Run
 ```powershell
 cargo build --release
 .\target\release\MiRecord.exe
 ```
-Hoặc chạy trực tiếp bản đã xuất tại `.\publish\MiRecord.exe`.
+Or run the pre-built binary directly from `.\publish\MiRecord.exe`.
