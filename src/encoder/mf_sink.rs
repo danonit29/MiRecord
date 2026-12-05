@@ -79,8 +79,9 @@ impl MfMp4Sink {
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_tmp.as_ptr()), None, &attrs)
                 .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {}", e))?;
 
-            // 1. Video Output (H.264 High Profile, high bitrate for razor-sharp screen text & webcam)
-            let target_bitrate = (width * height * 10).clamp(16_000_000, 35_000_000);
+            // 1. Video Output (H.264 High Profile, scaled bitrate for 60 FPS crisp screen text & webcam)
+            let fps_mult = (fps / 30).max(1);
+            let target_bitrate = (width * height * 10 * fps_mult).clamp(24_000_000, 48_000_000);
             let video_out: IMFMediaType = MFCreateMediaType()
                 .map_err(|e| format!("Create video_out MediaType failed: {}", e))?;
             video_out

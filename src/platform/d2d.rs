@@ -10,7 +10,8 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -156,6 +157,16 @@ impl D2dLayeredSurface {
                 old_bmp,
                 pixels: bits as *mut u32,
             })
+        }
+    }
+
+    pub fn set_text_cleartype(&self, enable: bool) {
+        unsafe {
+            self.rt.SetTextAntialiasMode(if enable {
+                D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+            } else {
+                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+            });
         }
     }
 

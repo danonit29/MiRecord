@@ -188,7 +188,8 @@ fn run_webcam_loop(
                 MFCreateSourceReaderFromMediaSource(&source, reader_attrs.as_ref())
                     .map_err(|e| format!("MFCreateSourceReaderFromMediaSource failed: {}", e))?;
 
-            // Pick the sharpest native HD resolution (up to 1280x720 / 1920x1080) with >= 24fps
+            // Pick the sharpest native HD resolution (up to 1280x720 / 1920x1080) with >= 20fps
+            let mut best_native: Option<IMFMediaType> = None;
             let mut best_size: Option<(u32, u32)> = None;
             let mut best_score: u64 = 0;
             let mut m_idx: u32 = 0;
@@ -209,14 +210,23 @@ fn run_webcam_loop(
                         .unwrap_or(30);
                     if nw <= 1920 && nh <= 1080 && fps_val >= 20 {
                         let area = (nw as u64) * (nh as u64);
-                        // Prefer 720p/1080p at smooth fps
                         let score = area + if fps_val >= 29 { 50_000 } else { 0 };
                         if score > best_score {
                             best_score = score;
                             best_size = Some((nw, nh));
+                            best_native = Some(native_type);
                         }
                     }
                 }
+            }
+
+            // Lock hardware camera stream to its native HD format first so it does not fall back to 640x480
+            if let Some(ref native) = best_native {
+                let _ = reader.SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    None,
+                    native,
+                );
             }
 
             let rgb_type: IMFMediaType =

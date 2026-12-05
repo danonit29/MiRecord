@@ -19,7 +19,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -285,6 +285,7 @@ pub fn render_toolbar_d2d(surface: &D2dLayeredSurface, inp: &ToolbarRenderInput)
     );
 
     // 3. Timer 00:00:00 (crisp DirectWrite Segoe UI)
+    surface.set_text_cleartype(true);
     let hrs = inp.elapsed_secs / 3600;
     let mins = (inp.elapsed_secs % 3600) / 60;
     let secs = inp.elapsed_secs % 60;
@@ -292,7 +293,7 @@ pub fn render_toolbar_d2d(surface: &D2dLayeredSurface, inp: &ToolbarRenderInput)
     if let Ok(timer_fmt) = surface.text_format(
         "Segoe UI",
         16.5,
-        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_WEIGHT_MEDIUM,
         DWRITE_TEXT_ALIGNMENT_CENTER,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     ) {
