@@ -1,3 +1,4 @@
+use crate::platform::d2d::{color_rgb, D2dLayeredSurface};
 use crate::platform::win32::{
     bring_window_topmost_by_title, get_primary_screen_size, get_system_dpi_scale, to_wide_null,
 };
@@ -5,13 +6,15 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    FF_SWISS, FW_BOLD, HBITMAP, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HBITMAP,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -148,8 +151,7 @@ struct CountdownWndState {
     size: i32,
     pos_x: i32,
     pos_y: i32,
-    hbmp: HBITMAP,
-    pixels: *mut u32,
+    surface: D2dLayeredSurface,
     last_rendered: u32,
 }
 
@@ -171,7 +173,7 @@ fn run_countdown_thread(shared: Arc<CountdownShared>) {
         let pos_x = ((sw as i32 - size) / 2).max(0);
         let pos_y = ((sh as i32 - size) / 2).max(0);
 
-        let Some((hbmp, pixels)) = make_layered_dib(size, size) else {
+        let Ok(surface) = D2dLayeredSurface::new(size, size) else {
             return;
         };
 
@@ -180,8 +182,7 @@ fn run_countdown_thread(shared: Arc<CountdownShared>) {
             size,
             pos_x,
             pos_y,
-            hbmp,
-            pixels,
+            surface,
             last_rendered: 0,
         });
         let state_ptr = &mut *state as *mut CountdownWndState;
@@ -204,17 +205,13 @@ fn run_countdown_thread(shared: Arc<CountdownShared>) {
         .unwrap_or_default();
 
         if hwnd.0.is_null() {
-            let _ = DeleteObject(hbmp);
             return;
         }
 
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         shared.hwnd_raw.store(hwnd.0 as isize, Ordering::Release);
 
-        // Store pointer in GWLP_USERDATA via manual wrapper via SetWindowLongPtrW? No: pass directly in global/thread-local!
         COUNTDOWN_STATE.with(|cell| cell.set(state_ptr));
-
-        // Initial sync in case digit was set before window creation finished
         let _ = PostMessageW(hwnd, WM_APP_SYNC_STATE, WPARAM(0), LPARAM(0));
 
         let mut msg = MSG::default();
@@ -225,7 +222,6 @@ fn run_countdown_thread(shared: Arc<CountdownShared>) {
 
         COUNTDOWN_STATE.with(|cell| cell.set(std::ptr::null_mut()));
         shared.hwnd_raw.store(0, Ordering::Release);
-        let _ = DeleteObject(hbmp);
     }
 }
 
@@ -251,10 +247,10 @@ unsafe extern "system" fn countdown_wnd_proc(
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     } else {
                         if st.last_rendered != d {
-                            render_countdown_digit(st.pixels, st.size, d);
+                            render_countdown_digit_d2d(&st.surface, st.size as f32, d);
                             st.last_rendered = d;
                         }
-                        push_layered_bitmap(hwnd, st.hbmp, st.pos_x, st.pos_y, st.size, st.size);
+                        st.surface.present(hwnd, st.pos_x, st.pos_y);
                         let _ = ShowWindow(hwnd, SW_SHOWNA);
                     }
                 }
@@ -273,102 +269,30 @@ unsafe extern "system" fn countdown_wnd_proc(
     }
 }
 
-/// Supersampled 4x GDI glyph rasterizer -> pure white anti-aliased digit with subtle shadow, zero frame.
-fn render_countdown_digit(dst_pixels: *mut u32, size: i32, digit: u32) {
-    let total = (size * size) as usize;
-    let out = unsafe { std::slice::from_raw_parts_mut(dst_pixels, total) };
-    out.fill(0);
-
-    let scale = 4i32;
-    let hi_size = size * scale;
-    let Some((hi_bmp, hi_ptr)) = make_layered_dib(hi_size, hi_size) else {
+/// DirectWrite razor-sharp pure white countdown digit (zero frame, zero blur).
+pub fn render_countdown_digit_d2d(surface: &D2dLayeredSurface, size: f32, digit: u32) {
+    if surface.begin_draw().is_err() {
         return;
-    };
-
-    unsafe {
-        let hi_slice = std::slice::from_raw_parts_mut(hi_ptr, (hi_size * hi_size) as usize);
-        hi_slice.fill(0);
-
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
-        let old_bmp = SelectObject(hdc_mem, hi_bmp);
-
-        let font_name = to_wide_null("Segoe UI");
-        let font = CreateFontW(
-            -(size * scale * 72 / 100),
-            0,
-            0,
-            0,
-            FW_BOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            ANTIALIASED_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-            PCWSTR(font_name.as_ptr()),
-        );
-        let old_font = SelectObject(hdc_mem, font);
-
-        let _ = SetBkMode(hdc_mem, TRANSPARENT);
-        let _ = SetTextColor(hdc_mem, COLORREF(0x00FF_FFFF));
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: hi_size,
-            bottom: hi_size,
-        };
-        let mut text = to_wide_null(&digit.to_string());
-        let text_len = text.len().saturating_sub(1);
-        let _ = DrawTextW(
-            hdc_mem,
-            &mut text[..text_len],
-            &mut rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-
-        SelectObject(hdc_mem, old_font);
-        let _ = DeleteObject(font);
-        SelectObject(hdc_mem, old_bmp);
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(None, hdc_screen);
-
-        // Downsample 4x4 luminance to smooth alpha mask
-        let mut mask = vec![0u8; total];
-        for y in 0..size {
-            for x in 0..size {
-                let mut sum = 0u32;
-                let base_y = y * scale;
-                let base_x = x * scale;
-                for sy in 0..scale {
-                    let row = (base_y + sy) * hi_size;
-                    for sx in 0..scale {
-                        let px = *hi_ptr.add((row + base_x + sx) as usize);
-                        sum += px & 0xFF;
-                    }
-                }
-                mask[(y * size + x) as usize] = (sum / 16) as u8;
-            }
-        }
-        let _ = DeleteObject(hi_bmp);
-
-        // Composite razor-sharp pure white digit with sharpened alpha ramp (zero blur/halo)
-        for y in 0..size {
-            for x in 0..size {
-                let idx = (y * size + x) as usize;
-                let raw_a = mask[idx] as f32 / 255.0;
-                // Steep contrast curve so edges are crisp instead of fuzzy
-                let fg_a = ((raw_a - 0.12) / 0.72).clamp(0.0, 1.0);
-                if fg_a <= 0.002 {
-                    continue;
-                }
-                let val = (fg_a * 255.0).round().clamp(0.0, 255.0) as u32;
-                out[idx] = (val << 24) | (val << 16) | (val << 8) | val;
-            }
-        }
     }
+    if let (Ok(fmt), Ok(white)) = (
+        surface.text_format(
+            "Segoe UI",
+            size * 0.68,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        ),
+        surface.brush(color_rgb(255, 255, 255)),
+    ) {
+        let rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: size,
+            bottom: size,
+        };
+        surface.draw_text(&digit.to_string(), &fmt, rect, &white);
+    }
+    surface.end_draw();
 }
 
 // ============================================================================

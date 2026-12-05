@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
 mod audio_dsp;
 mod capture;
 mod encoder;
@@ -9,63 +8,64 @@ mod recorder;
 mod storage;
 mod ui;
 
-use crate::app::{MiRecorderApp, TOOLBAR_WINDOW_TITLE};
-use crate::platform::win32::{enable_per_monitor_dpi_awareness, get_logical_screen_size};
-use egui::{FontData, FontDefinitions, FontFamily, Pos2, Vec2, ViewportBuilder};
+use crate::platform::d2d::D2dLayeredSurface;
+use crate::platform::overlay::render_countdown_digit_d2d;
+use crate::platform::win32::enable_per_monitor_dpi_awareness;
+use crate::ui::popover_win32::{popover_logical_size, render_popover, ActivePopover, PopoverData};
+use crate::ui::toolbar_win32::{
+    render_toolbar_d2d, run_toolbar_app, ToolbarRenderInput, TOOLBAR_WIN_H, TOOLBAR_WIN_W,
+};
+use std::path::PathBuf;
 
-fn install_crisp_windows_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    if let Ok(segoe) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts
-            .font_data
-            .insert("segoe_ui".to_owned(), FontData::from_owned(segoe));
-        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-            list.insert(0, "segoe_ui".to_owned());
-        }
-    }
-    if let Ok(consolas) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
-        fonts
-            .font_data
-            .insert("consolas".to_owned(), FontData::from_owned(consolas));
-        if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
-            list.insert(0, "consolas".to_owned());
-        }
-    }
-    ctx.set_fonts(fonts);
-    ctx.tessellation_options_mut(|opts| {
-        opts.feathering = true;
-        opts.feathering_size_in_pixels = 0.35;
-    });
-}
-
-fn main() -> eframe::Result<()> {
+fn main() {
     enable_per_monitor_dpi_awareness();
 
-    let (screen_w, screen_h) = get_logical_screen_size();
-    let toolbar_w = 446.0;
-    let toolbar_h = 50.0;
-    let start_x = ((screen_w - toolbar_w) * 0.5).max(20.0);
-    let start_y = ((screen_h - toolbar_h) * 0.5).max(20.0);
+    // Optional headless diagnostic render to inspect exact Direct2D pixels
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--diag-render" {
+        let dir = PathBuf::from(&args[2]);
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(tb) = D2dLayeredSurface::new(TOOLBAR_WIN_W, TOOLBAR_WIN_H) {
+            let inp = ToolbarRenderInput {
+                is_recording: true,
+                is_paused: false,
+                is_counting_down: false,
+                elapsed_secs: 132,
+                system_audio_on: true,
+                system_volume: 1.0,
+                mic_on: true,
+                mic_gain: 1.5,
+                mic_far_field_boost: true,
+                webcam_on: false,
+                annotation_on: false,
+                active_popover: None,
+                hovered: None,
+            };
+            render_toolbar_d2d(&tb, &inp);
+            let _ = tb.save_bmp(&dir.join("diag_toolbar.bmp"));
+        }
+        let (pw, ph) = popover_logical_size(ActivePopover::Microphone);
+        if let Ok(pop) = D2dLayeredSurface::new(pw, ph) {
+            let data = PopoverData {
+                kind: ActivePopover::Microphone,
+                system_audio_on: true,
+                system_volume: 1.0,
+                mic_on: true,
+                mic_gain: 2.5,
+                mic_far_field_boost: true,
+                webcam_on: false,
+                webcams: &[],
+                selected_webcam: 0,
+            };
+            render_popover(&pop, &data);
+            let _ = pop.save_bmp(&dir.join("diag_popover.bmp"));
+        }
+        if let Ok(cd) = D2dLayeredSurface::new(220, 220) {
+            render_countdown_digit_d2d(&cd, 220.0, 3);
+            let _ = cd.save_bmp(&dir.join("diag_countdown.bmp"));
+        }
+        return;
+    }
 
-    let options = eframe::NativeOptions {
-        multisampling: 4,
-        viewport: ViewportBuilder::default()
-            .with_title(TOOLBAR_WINDOW_TITLE)
-            .with_decorations(false)
-            .with_transparent(false)
-            .with_always_on_top()
-            .with_resizable(false)
-            .with_inner_size(Vec2::new(toolbar_w, toolbar_h))
-            .with_position(Pos2::new(start_x, start_y)),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        TOOLBAR_WINDOW_TITLE,
-        options,
-        Box::new(|cc| {
-            install_crisp_windows_fonts(&cc.egui_ctx);
-            Ok(Box::new(MiRecorderApp::new()))
-        }),
-    )
+    let _ = run_toolbar_app();
 }
