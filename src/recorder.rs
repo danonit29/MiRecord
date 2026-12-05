@@ -187,28 +187,48 @@ impl RecordingSession {
             }
         });
 
-        // Luồng Audio Capture & Mixer (20ms / chunk)
+        // Luồng Audio Capture & Mixer (20ms / chunk, PTS liên tục chuẩn 48kHz)
         let stop_a = Arc::clone(&stop_flag);
         let clock_a = Arc::clone(&clock);
         let audio_handle = thread::spawn(move || {
             let mut mixer = AudioMixer::new();
+            // Tạo jitter buffer ~25ms cho WASAPI tránh hụt mẫu (underrun) gây tiếng giựt
+            thread::sleep(Duration::from_millis(25));
             let chunk_interval = Duration::from_millis(20);
+            const CHUNK_PTS_100NS: i64 = 200_000; // 20ms = 960 frames @ 48kHz
+            let mut next_audio_pts: Option<i64> = None;
+            let mut next_tick = Instant::now();
 
             while !stop_a.load(Ordering::Acquire) {
-                let tick_start = Instant::now();
-                if let Some(pts) = clock_a.pts_100ns() {
+                if let Some(wall_pts) = clock_a.pts_100ns() {
+                    let pts = match next_audio_pts {
+                        Some(p) if (wall_pts - p).abs() <= 600_000 => p,
+                        _ => wall_pts,
+                    };
+                    next_audio_pts = Some(pts + CHUNK_PTS_100NS);
+
                     let pcm = mixer.mix_chunk_bytes(&audio_params);
                     let _ = tx_audio.try_send(MediaPacket::Audio {
                         pcm,
                         pts_100ns: pts,
                     });
                 } else {
+                    next_audio_pts = None;
                     mixer.drain_all();
                 }
 
-                let spent = tick_start.elapsed();
-                if spent < chunk_interval {
-                    thread::sleep(chunk_interval - spent);
+                next_tick += chunk_interval;
+                let now = Instant::now();
+                if next_tick > now {
+                    let rem = next_tick - now;
+                    if rem > Duration::from_millis(3) {
+                        thread::sleep(rem - Duration::from_millis(3));
+                    }
+                    while Instant::now() < next_tick {
+                        std::thread::yield_now();
+                    }
+                } else {
+                    next_tick = now;
                 }
             }
         });
