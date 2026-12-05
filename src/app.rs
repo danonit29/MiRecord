@@ -179,6 +179,10 @@ impl Drop for MiRecorderApp {
 }
 
 impl eframe::App for MiRecorderApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [1.0, 1.0, 1.0, 1.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Apply capture exclusion once HWND exists
         if !self.capture_excluded_applied {
@@ -188,7 +192,7 @@ impl eframe::App for MiRecorderApp {
         }
 
         // Apply crisp Win32 rounded pill clipping only when DPI changes
-        let radius_px = (24.0 * ctx.pixels_per_point()).round() as i32;
+        let radius_px = (25.0 * ctx.pixels_per_point()).round() as i32;
         if self.last_rounded_radius_px != Some(radius_px) {
             if apply_rounded_window_region(TOOLBAR_WINDOW_TITLE, radius_px) {
                 self.last_rounded_radius_px = Some(radius_px);
@@ -254,8 +258,8 @@ impl eframe::App for MiRecorderApp {
 
         let panel_frame = egui::Frame::none()
             .fill(Color32::WHITE)
-            .rounding(24.0)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225)))
+            .rounding(25.0)
+            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(203, 213, 225)))
             .inner_margin(egui::Margin::symmetric(8.0, 4.0));
 
         let actions = egui::CentralPanel::default()

@@ -354,37 +354,18 @@ fn render_countdown_digit(dst_pixels: *mut u32, size: i32, digit: u32) {
         }
         let _ = DeleteObject(hi_bmp);
 
-        // Composite crisp pure white digit with a tight 1px dark rim (no offset ghost shadow)
+        // Composite razor-sharp pure white digit with sharpened alpha ramp (zero blur/halo)
         for y in 0..size {
             for x in 0..size {
                 let idx = (y * size + x) as usize;
-                let fg_a = (mask[idx] as f32 / 255.0).powf(0.85);
-
-                let mut rim_max = 0.0_f32;
-                for oy in -1..=1 {
-                    let ny = y + oy;
-                    if ny < 0 || ny >= size {
-                        continue;
-                    }
-                    for ox in -1..=1 {
-                        let nx = x + ox;
-                        if nx < 0 || nx >= size {
-                            continue;
-                        }
-                        let neighbor_a = mask[(ny * size + nx) as usize] as f32 / 255.0;
-                        if neighbor_a > rim_max {
-                            rim_max = neighbor_a;
-                        }
-                    }
-                }
-                let halo_a = rim_max * 0.28;
-                let out_a = (fg_a + halo_a * (1.0 - fg_a)).clamp(0.0, 1.0);
-                if out_a <= 0.002 {
+                let raw_a = mask[idx] as f32 / 255.0;
+                // Steep contrast curve so edges are crisp instead of fuzzy
+                let fg_a = ((raw_a - 0.12) / 0.72).clamp(0.0, 1.0);
+                if fg_a <= 0.002 {
                     continue;
                 }
-                let premul_white = (fg_a * 255.0).round().clamp(0.0, 255.0) as u32;
-                let a_byte = (out_a * 255.0).round().clamp(0.0, 255.0) as u32;
-                out[idx] = (a_byte << 24) | (premul_white << 16) | (premul_white << 8) | premul_white;
+                let val = (fg_a * 255.0).round().clamp(0.0, 255.0) as u32;
+                out[idx] = (val << 24) | (val << 16) | (val << 8) | val;
             }
         }
     }

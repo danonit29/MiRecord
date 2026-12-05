@@ -87,19 +87,19 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
         } else {
             "Pause"
         };
-        if draw_circle_button(ui, 32.0, pause_tip, |painter, center| {
+        if draw_circle_button(ui, 34.0, pause_tip, |painter, center| {
             if !state.is_recording {
                 let dot_color = if state.is_counting_down {
                     Color32::from_rgb(245, 158, 11)
                 } else {
                     Color32::from_rgb(239, 68, 68)
                 };
-                painter.circle_filled(center, 7.0, dot_color);
+                painter.circle_filled(center, 7.5, dot_color);
             } else if state.is_paused {
                 let pts = vec![
-                    Pos2::new(center.x - 3.5, center.y - 6.0),
-                    Pos2::new(center.x - 3.5, center.y + 6.0),
-                    Pos2::new(center.x + 6.0, center.y),
+                    Pos2::new(center.x - 4.0, center.y - 6.5),
+                    Pos2::new(center.x - 4.0, center.y + 6.5),
+                    Pos2::new(center.x + 6.5, center.y),
                 ];
                 painter.add(egui::Shape::convex_polygon(
                     pts,
@@ -109,12 +109,12 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
             } else {
                 let bar_color = Color32::from_rgb(31, 41, 55);
                 painter.rect_filled(
-                    Rect::from_center_size(Pos2::new(center.x - 3.5, center.y), Vec2::new(3.0, 11.0)),
+                    Rect::from_center_size(Pos2::new(center.x - 3.5, center.y), Vec2::new(3.2, 12.0)),
                     1.0,
                     bar_color,
                 );
                 painter.rect_filled(
-                    Rect::from_center_size(Pos2::new(center.x + 3.5, center.y), Vec2::new(3.0, 11.0)),
+                    Rect::from_center_size(Pos2::new(center.x + 3.5, center.y), Vec2::new(3.2, 12.0)),
                     1.0,
                     bar_color,
                 );
@@ -132,14 +132,14 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
         } else {
             "Stop & Save"
         };
-        let stop_resp = draw_circle_button(ui, 32.0, stop_tip, |painter, center| {
+        let stop_resp = draw_circle_button(ui, 34.0, stop_tip, |painter, center| {
             let color = if stop_enabled {
                 Color32::from_rgb(239, 68, 68)
             } else {
-                Color32::from_rgb(245, 165, 165)
+                Color32::from_rgb(248, 113, 113)
             };
             painter.rect_filled(
-                Rect::from_center_size(center, Vec2::splat(10.0)),
+                Rect::from_center_size(center, Vec2::splat(11.0)),
                 1.5,
                 color,
             );
@@ -157,7 +157,7 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
         let timer_text = format!("{:02}:{:02}:{:02}", hrs, mins, secs);
         ui.label(
             egui::RichText::new(timer_text)
-                .font(FontId::monospace(15.0))
+                .font(FontId::monospace(16.0))
                 .color(Color32::from_rgb(55, 65, 81)),
         );
 
@@ -189,25 +189,25 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            if draw_icon_button(ui, 24.0, &sys_tip, |painter, c| {
+            if draw_icon_button(ui, 26.0, &sys_tip, |painter, c| {
                 let col = icon_color(sys_on);
                 let body = vec![
-                    Pos2::new(c.x - 8.0, c.y - 3.0),
-                    Pos2::new(c.x - 4.0, c.y - 3.0),
-                    Pos2::new(c.x + 1.0, c.y - 7.0),
-                    Pos2::new(c.x + 1.0, c.y + 7.0),
-                    Pos2::new(c.x - 4.0, c.y + 3.0),
-                    Pos2::new(c.x - 8.0, c.y + 3.0),
+                    Pos2::new(c.x - 9.0, c.y - 3.5),
+                    Pos2::new(c.x - 4.5, c.y - 3.5),
+                    Pos2::new(c.x + 1.5, c.y - 8.0),
+                    Pos2::new(c.x + 1.5, c.y + 8.0),
+                    Pos2::new(c.x - 4.5, c.y + 3.5),
+                    Pos2::new(c.x - 9.0, c.y + 3.5),
                 ];
                 painter.add(egui::Shape::convex_polygon(body, col, Stroke::NONE));
                 if sys_on {
                     painter.line_segment(
-                        [Pos2::new(c.x + 4.5, c.y - 3.5), Pos2::new(c.x + 4.5, c.y + 3.5)],
-                        Stroke::new(1.8_f32, col),
+                        [Pos2::new(c.x + 5.0, c.y - 4.0), Pos2::new(c.x + 5.0, c.y + 4.0)],
+                        Stroke::new(2.2_f32, col),
                     );
                     painter.line_segment(
-                        [Pos2::new(c.x + 8.0, c.y - 5.5), Pos2::new(c.x + 8.0, c.y + 5.5)],
-                        Stroke::new(1.8_f32, col),
+                        [Pos2::new(c.x + 8.5, c.y - 6.5), Pos2::new(c.x + 8.5, c.y + 6.5)],
+                        Stroke::new(2.2_f32, col),
                     );
                 } else {
                     draw_slash(painter, c);
@@ -245,12 +245,16 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            if draw_icon_button(ui, 24.0, &mic_tip, |painter, c| {
+            if draw_icon_button(ui, 26.0, &mic_tip, |painter, c| {
                 let col = icon_color(mic_on);
-                painter.circle_filled(Pos2::new(c.x + 2.0, c.y - 3.0), 4.5, col);
+                painter.circle_filled(Pos2::new(c.x + 2.5, c.y - 3.5), 5.0, col);
                 painter.line_segment(
-                    [Pos2::new(c.x - 1.0, c.y + 0.5), Pos2::new(c.x - 6.0, c.y + 6.5)],
-                    Stroke::new(2.4_f32, col),
+                    [Pos2::new(c.x - 0.5, c.y - 6.5), Pos2::new(c.x + 5.5, c.y - 0.5)],
+                    Stroke::new(1.5_f32, Color32::WHITE),
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x - 1.0, c.y + 0.5), Pos2::new(c.x - 6.5, c.y + 7.0)],
+                    Stroke::new(2.8_f32, col),
                 );
                 if !mic_on {
                     draw_slash(painter, c);
@@ -280,15 +284,15 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
             ui.spacing_mut().item_spacing.x = 0.0;
             if draw_icon_button(
                 ui,
-                24.0,
+                26.0,
                 if cam_on { "Webcam: ON" } else { "Webcam: OFF" },
                 |painter, c| {
                     let col = icon_color(cam_on);
-                    painter.circle_stroke(Pos2::new(c.x, c.y - 1.5), 5.5, Stroke::new(1.8_f32, col));
-                    painter.circle_filled(Pos2::new(c.x, c.y - 1.5), 2.2, col);
+                    painter.circle_stroke(Pos2::new(c.x, c.y - 1.5), 6.0, Stroke::new(2.2_f32, col));
+                    painter.circle_filled(Pos2::new(c.x, c.y - 1.5), 2.6, col);
                     painter.line_segment(
-                        [Pos2::new(c.x - 4.5, c.y + 6.5), Pos2::new(c.x + 4.5, c.y + 6.5)],
-                        Stroke::new(1.8_f32, col),
+                        [Pos2::new(c.x - 5.0, c.y + 7.0), Pos2::new(c.x + 5.0, c.y + 7.0)],
+                        Stroke::new(2.2_f32, col),
                     );
                     if !cam_on {
                         draw_slash(painter, c);
@@ -319,7 +323,7 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
         let pen_on = *state.annotation_on;
         if draw_icon_button(
             ui,
-            24.0,
+            26.0,
             if pen_on {
                 "Draw: ON (Right-click clear, ESC exit)"
             } else {
@@ -332,12 +336,12 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
                     Color32::from_rgb(31, 41, 55)
                 };
                 painter.line_segment(
-                    [Pos2::new(c.x - 5.0, c.y + 5.0), Pos2::new(c.x + 5.0, c.y - 6.0)],
-                    Stroke::new(2.2_f32, col),
+                    [Pos2::new(c.x - 5.5, c.y + 5.5), Pos2::new(c.x + 5.5, c.y - 6.5)],
+                    Stroke::new(2.8_f32, col),
                 );
                 painter.line_segment(
-                    [Pos2::new(c.x - 6.0, c.y + 6.5), Pos2::new(c.x + 5.0, c.y + 6.5)],
-                    Stroke::new(1.5_f32, col),
+                    [Pos2::new(c.x - 6.5, c.y + 7.0), Pos2::new(c.x + 6.0, c.y + 7.0)],
+                    Stroke::new(1.8_f32, col),
                 );
             },
         )
@@ -347,10 +351,10 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
         }
 
         // 9. Minimize (-) button
-        if draw_icon_button(ui, 22.0, "Minimize", |painter, c| {
+        if draw_icon_button(ui, 24.0, "Minimize", |painter, c| {
             painter.line_segment(
-                [Pos2::new(c.x - 5.5, c.y), Pos2::new(c.x + 5.5, c.y)],
-                Stroke::new(2.0_f32, Color32::from_rgb(31, 41, 55)),
+                [Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x + 6.0, c.y)],
+                Stroke::new(2.4_f32, Color32::from_rgb(31, 41, 55)),
             );
         })
         .clicked()
@@ -750,8 +754,8 @@ fn icon_color(active: bool) -> Color32 {
 
 fn draw_slash(painter: &egui::Painter, c: Pos2) {
     painter.line_segment(
-        [Pos2::new(c.x - 8.0, c.y - 8.0), Pos2::new(c.x + 8.0, c.y + 8.0)],
-        Stroke::new(2.0_f32, Color32::from_rgb(31, 41, 55)),
+        [Pos2::new(c.x - 8.5, c.y - 8.5), Pos2::new(c.x + 8.5, c.y + 8.5)],
+        Stroke::new(2.4_f32, Color32::from_rgb(31, 41, 55)),
     );
 }
 
@@ -771,9 +775,9 @@ fn draw_circle_button(
     };
     painter.circle(
         center,
-        size * 0.46,
+        size * 0.45,
         bg,
-        Stroke::new(1.4_f32, Color32::from_rgb(31, 41, 55)),
+        Stroke::new(1.8_f32, Color32::from_rgb(31, 41, 55)),
     );
     paint_icon(painter, center);
     resp.on_hover_text(tooltip)

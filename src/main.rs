@@ -32,18 +32,23 @@ fn install_crisp_windows_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+    ctx.tessellation_options_mut(|opts| {
+        opts.feathering = true;
+        opts.feathering_size_in_pixels = 0.35;
+    });
 }
 
 fn main() -> eframe::Result<()> {
     enable_per_monitor_dpi_awareness();
 
     let (screen_w, screen_h) = get_logical_screen_size();
-    let toolbar_w = 430.0;
-    let toolbar_h = 48.0;
+    let toolbar_w = 446.0;
+    let toolbar_h = 50.0;
     let start_x = ((screen_w - toolbar_w) * 0.5).max(20.0);
     let start_y = ((screen_h - toolbar_h) * 0.5).max(20.0);
 
     let options = eframe::NativeOptions {
+        multisampling: 4,
         viewport: ViewportBuilder::default()
             .with_title(TOOLBAR_WINDOW_TITLE)
             .with_decorations(false)
