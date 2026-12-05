@@ -38,6 +38,22 @@ pub fn color_rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     color_rgba(r, g, b, 1.0)
 }
 
+/// Snap a logical DIP coordinate onto the nearest physical pixel boundary.
+#[inline]
+pub fn snap_to_pixel(val: f32, dpi_scale: f32) -> f32 {
+    let s = dpi_scale.max(1.0);
+    (val * s).round() / s
+}
+
+/// Snap a stroke centerline so odd-pixel-wide horizontal/vertical lines align cleanly to pixel centers.
+#[inline]
+pub fn snap_stroke_center(val: f32, stroke_dip: f32, dpi_scale: f32) -> f32 {
+    let s = dpi_scale.max(1.0);
+    let phys_stroke = (stroke_dip * s).round().max(1.0);
+    let half_px = if (phys_stroke as i32) % 2 == 1 { 0.5 } else { 0.0 };
+    ((val * s).floor() + half_px) / s
+}
+
 /// Hardware-grade Direct2D + DirectWrite renderer targeting a 32-bit premultiplied BGRA DIB
 /// for razor-sharp, anti-aliased, 100% opaque-interior rounded Win32 Layered Windows.
 pub struct D2dLayeredSurface {
@@ -45,6 +61,7 @@ pub struct D2dLayeredSurface {
     pub dwrite: IDWriteFactory,
     pub rt: ID2D1DCRenderTarget,
     pub round_stroke: ID2D1StrokeStyle,
+    pub dpi_scale: f32,
     pub width: i32,
     pub height: i32,
     hdc_mem: HDC,
@@ -55,6 +72,14 @@ pub struct D2dLayeredSurface {
 
 impl D2dLayeredSurface {
     pub fn new(width: i32, height: i32) -> Result<Self, String> {
+        Self::new_scaled(width as f32, height as f32, 1.0)
+    }
+
+    pub fn new_scaled(logical_w: f32, logical_h: f32, dpi_scale: f32) -> Result<Self, String> {
+        let scale = dpi_scale.max(1.0);
+        let width = (logical_w * scale).round().max(1.0) as i32;
+        let height = (logical_h * scale).round().max(1.0) as i32;
+
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
                 .map_err(|e| format!("D2D1CreateFactory failed: {}", e))?;
@@ -62,14 +87,15 @@ impl D2dLayeredSurface {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {}", e))?;
 
+            let dpi = 96.0 * scale;
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: dpi,
+                dpiY: dpi,
                 ..Default::default()
             };
 
@@ -122,6 +148,7 @@ impl D2dLayeredSurface {
                 dwrite,
                 rt,
                 round_stroke,
+                dpi_scale: scale,
                 width,
                 height,
                 hdc_mem,

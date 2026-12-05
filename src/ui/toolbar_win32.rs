@@ -1,9 +1,12 @@
 use crate::audio_dsp::mixer::AudioControlParams;
 use crate::capture::webcam::{list_webcams, WebcamDevice};
-use crate::platform::d2d::{color_rgb, color_rgba, D2dLayeredSurface};
+use crate::platform::d2d::{
+    color_rgb, color_rgba, snap_stroke_center, snap_to_pixel, D2dLayeredSurface,
+};
 use crate::platform::overlay::{AnnotationOverlay, CountdownOverlay};
 use crate::platform::win32::{
-    get_primary_screen_size, is_escape_key_down, play_recording_start_chime, to_wide_null,
+    get_dpi_scale_for_hwnd, get_primary_screen_size, is_escape_key_down,
+    play_recording_start_chime, to_wide_null,
 };
 use crate::recorder::RecordingSession;
 use crate::ui::popover_win32::{
@@ -27,13 +30,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
-    SWP_NOACTIVATE, SW_HIDE, SW_MINIMIZE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED: u32 = 0x02E0;
 
 pub const TOOLBAR_WINDOW_TITLE: &str = "MiRecorder";
 const COUNTDOWN_DURATION_SECS: f32 = 3.0;
@@ -151,13 +155,14 @@ pub fn render_toolbar_d2d(surface: &D2dLayeredSurface, inp: &ToolbarRenderInput)
         return hits;
     }
 
+    let s = surface.dpi_scale;
     let bar = D2D_RECT_F {
-        left: BAR_PAD,
-        top: TOOLTIP_STRIP_H + BAR_PAD,
-        right: BAR_PAD + BAR_W,
-        bottom: TOOLTIP_STRIP_H + BAR_PAD + BAR_H,
+        left: snap_to_pixel(BAR_PAD, s),
+        top: snap_to_pixel(TOOLTIP_STRIP_H + BAR_PAD, s),
+        right: snap_to_pixel(BAR_PAD + BAR_W, s),
+        bottom: snap_to_pixel(TOOLTIP_STRIP_H + BAR_PAD + BAR_H, s),
     };
-    let cy = (bar.top + bar.bottom) * 0.5;
+    let cy = snap_stroke_center((bar.top + bar.bottom) * 0.5, 2.4, s);
     let radius = BAR_H * 0.5;
 
     // Soft drop shadow + 100% solid opaque white pill background
@@ -463,8 +468,9 @@ pub fn render_toolbar_d2d(surface: &D2dLayeredSurface, inp: &ToolbarRenderInput)
     surface.draw_line(pen_cx - 5.5, cy + 5.5, pen_cx + 5.5, cy - 6.5, 2.8, pen_b);
     surface.draw_line(pen_cx - 6.5, cy + 7.2, pen_cx + 6.5, cy + 7.2, 1.8, pen_b);
 
-    // 9. Minimize (-) icon
-    let min_cx = pen_cx + 34.0;
+    // 9. Minimize (-) icon (pixel-snapped horizontal line)
+    let min_cx = snap_to_pixel(pen_cx + 34.0, s);
+    let min_cy = snap_stroke_center(cy, 2.4, s);
     let min_rect = icon_rect(min_cx, cy, 26.0);
     hits.push(HitZone {
         rect: min_rect,
@@ -473,7 +479,7 @@ pub fn render_toolbar_d2d(surface: &D2dLayeredSurface, inp: &ToolbarRenderInput)
     if inp.hovered == Some(ToolbarBtn::Minimize) {
         surface.fill_rounded_rect(min_rect, 6.0, &hover_bg);
     }
-    surface.draw_line(min_cx - 6.0, cy, min_cx + 6.0, cy, 2.4, &ink);
+    surface.draw_line(min_cx - 6.0, min_cy, min_cx + 6.0, min_cy, 2.4, &ink);
 
     // Optional crisp English tooltip pill in the transparent top strip above the hovered icon
     if let Some(hbtn) = inp.hovered {
@@ -634,18 +640,25 @@ impl AppState {
         self.active_popover = Some(kind);
         self.popover_dragging_slider = None;
 
-        let (pw, ph) = popover_logical_size(kind);
-        self.popover_surface = D2dLayeredSurface::new(pw, ph).ok();
+        let (pw_dip, ph_dip) = popover_logical_size(kind);
+        let scale = self.toolbar_surface.dpi_scale;
+        let Ok(pop_surf) = D2dLayeredSurface::new_scaled(pw_dip as f32, ph_dip as f32, scale)
+        else {
+            return;
+        };
+        let pw = pop_surf.width;
+        let ph = pop_surf.height;
+        self.popover_surface = Some(pop_surf);
 
         unsafe {
             let mut trc = RECT::default();
             let _ = GetWindowRect(self.toolbar_hwnd, &mut trc);
-            let x_off = match kind {
-                ActivePopover::SystemAudio => 125,
-                ActivePopover::Microphone => 145,
-                ActivePopover::Webcam => 185,
+            let x_off_dip = match kind {
+                ActivePopover::SystemAudio => 125.0,
+                ActivePopover::Microphone => 145.0,
+                ActivePopover::Webcam => 185.0,
             };
-            let px = (trc.left + x_off).max(8);
+            let px = (trc.left + (x_off_dip * scale).round() as i32).max(8);
             let py = trc.bottom - 2;
             let _ = SetWindowPos(
                 self.popover_hwnd,
@@ -939,7 +952,22 @@ pub fn run_toolbar_app() -> Result<(), String> {
         )
         .map_err(|e| format!("CreateWindowExW popover failed: {}", e))?;
 
-        let toolbar_surface = D2dLayeredSurface::new(TOOLBAR_WIN_W, TOOLBAR_WIN_H)?;
+        let init_scale = get_dpi_scale_for_hwnd(toolbar_hwnd);
+        let toolbar_surface =
+            D2dLayeredSurface::new_scaled(TOOLBAR_WIN_W as f32, TOOLBAR_WIN_H as f32, init_scale)?;
+        if toolbar_surface.width != TOOLBAR_WIN_W || toolbar_surface.height != TOOLBAR_WIN_H {
+            let cx = ((sw as i32 - toolbar_surface.width) / 2).max(0);
+            let cy = ((sh as i32 - toolbar_surface.height) / 2).max(0);
+            let _ = SetWindowPos(
+                toolbar_hwnd,
+                HWND_TOPMOST,
+                cx,
+                cy,
+                toolbar_surface.width,
+                toolbar_surface.height,
+                SWP_NOACTIVATE,
+            );
+        }
         let audio_params = Arc::new(AudioControlParams::new(true, true, 1.0, 1.5, true));
 
         let mut app = Box::new(AppState {
@@ -1023,6 +1051,9 @@ unsafe extern "system" fn toolbar_wnd_proc(
                 }
                 let app = &mut *ptr;
                 let (x, y) = unpack_xy(lparam);
+                let s = app.toolbar_surface.dpi_scale;
+                let lx = x as f32 / s;
+                let ly = y as f32 / s;
 
                 // Drag from anywhere on toolbar once pointer moves > 3px while pressed
                 if let Some((dx0, dy0)) = app.mouse_down_pos {
@@ -1050,7 +1081,7 @@ unsafe extern "system" fn toolbar_wnd_proc(
                 let new_hover = app
                     .toolbar_hits
                     .iter()
-                    .find(|z| rect_contains(z.rect, x as f32, y as f32))
+                    .find(|z| rect_contains(z.rect, lx, ly))
                     .map(|z| z.btn);
                 if new_hover != app.hovered {
                     app.hovered = new_hover;
@@ -1079,10 +1110,13 @@ unsafe extern "system" fn toolbar_wnd_proc(
                 if !ptr.is_null() {
                     let app = &mut *ptr;
                     let (x, y) = unpack_xy(lparam);
+                    let s = app.toolbar_surface.dpi_scale;
+                    let lx = x as f32 / s;
+                    let ly = y as f32 / s;
                     let hit_btn = app
                         .toolbar_hits
                         .iter()
-                        .find(|z| rect_contains(z.rect, x as f32, y as f32))
+                        .find(|z| rect_contains(z.rect, lx, ly))
                         .map(|z| z.btn);
                     if hit_btn.is_none() {
                         // Clicking any empty/label/grip area drags immediately with zero delay
@@ -1108,6 +1142,38 @@ unsafe extern "system" fn toolbar_wnd_proc(
                     app.mouse_down_pos = None;
                     if let Some(b) = btn {
                         app.handle_toolbar_click(b);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            APP_PTR.with(|c| {
+                let ptr = c.get();
+                if ptr.is_null() {
+                    return;
+                }
+                let app = &mut *ptr;
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                let new_scale = (new_dpi as f32 / 96.0).max(1.0);
+                if let Ok(new_surf) =
+                    D2dLayeredSurface::new_scaled(TOOLBAR_WIN_W as f32, TOOLBAR_WIN_H as f32, new_scale)
+                {
+                    let suggested = &*(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        suggested.left,
+                        suggested.top,
+                        new_surf.width,
+                        new_surf.height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    app.toolbar_surface = new_surf;
+                    app.redraw_toolbar();
+                    if let Some(kind) = app.active_popover {
+                        app.active_popover = None;
+                        app.open_or_toggle_popover(kind);
                     }
                 }
             });
@@ -1178,10 +1244,17 @@ unsafe extern "system" fn popover_wnd_proc(
                 }
                 let app = &mut *ptr;
                 let (x, y) = unpack_xy(lparam);
+                let s = app
+                    .popover_surface
+                    .as_ref()
+                    .map(|p| p.dpi_scale)
+                    .unwrap_or(app.toolbar_surface.dpi_scale);
+                let lx = x as f32 / s;
+                let ly = y as f32 / s;
                 let hit = app
                     .popover_hits
                     .iter()
-                    .find(|(r, _)| rect_contains(*r, x as f32, y as f32))
+                    .find(|(r, _)| rect_contains(*r, lx, ly))
                     .map(|(_, h)| *h);
 
                 if let Some(h) = hit {
@@ -1208,7 +1281,7 @@ unsafe extern "system" fn popover_wnd_proc(
                         PopoverHit::SliderTrack { left, right } => {
                             app.popover_dragging_slider = Some((left, right));
                             SetCapture(hwnd);
-                            app.apply_slider_x(x as f32, left, right);
+                            app.apply_slider_x(lx, left, right);
                         }
                         PopoverHit::PresetMute => {
                             app.system_audio_on = false;
@@ -1257,7 +1330,12 @@ unsafe extern "system" fn popover_wnd_proc(
                     let app = &mut *ptr;
                     if let Some((left, right)) = app.popover_dragging_slider {
                         let (x, _) = unpack_xy(lparam);
-                        app.apply_slider_x(x as f32, left, right);
+                        let s = app
+                            .popover_surface
+                            .as_ref()
+                            .map(|p| p.dpi_scale)
+                            .unwrap_or(app.toolbar_surface.dpi_scale);
+                        app.apply_slider_x(x as f32 / s, left, right);
                     }
                 }
             });

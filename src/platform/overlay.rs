@@ -169,13 +169,12 @@ fn run_countdown_thread(shared: Arc<CountdownShared>) {
 
         let (sw, sh) = get_primary_screen_size();
         let dpi_scale = get_system_dpi_scale();
-        let size = (220.0 * dpi_scale).round() as i32;
-        let pos_x = ((sw as i32 - size) / 2).max(0);
-        let pos_y = ((sh as i32 - size) / 2).max(0);
-
-        let Ok(surface) = D2dLayeredSurface::new(size, size) else {
+        let Ok(surface) = D2dLayeredSurface::new_scaled(220.0, 220.0, dpi_scale) else {
             return;
         };
+        let size = surface.width;
+        let pos_x = ((sw as i32 - size) / 2).max(0);
+        let pos_y = ((sh as i32 - size) / 2).max(0);
 
         let mut state = Box::new(CountdownWndState {
             shared: Arc::clone(&shared),
@@ -247,7 +246,8 @@ unsafe extern "system" fn countdown_wnd_proc(
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     } else {
                         if st.last_rendered != d {
-                            render_countdown_digit_d2d(&st.surface, st.size as f32, d);
+                            let logical_sz = st.size as f32 / st.surface.dpi_scale;
+                            render_countdown_digit_d2d(&st.surface, logical_sz, d);
                             st.last_rendered = d;
                         }
                         st.surface.present(hwnd, st.pos_x, st.pos_y);

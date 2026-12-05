@@ -1,5 +1,5 @@
 use crate::capture::webcam::WebcamDevice;
-use crate::platform::d2d::{color_rgb, D2dLayeredSurface};
+use crate::platform::d2d::{color_rgb, snap_to_pixel, D2dLayeredSurface};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -52,13 +52,14 @@ pub fn render_popover(surface: &D2dLayeredSurface, data: &PopoverData<'_>) -> Ve
         return hits;
     }
 
-    let w = surface.width as f32;
-    let h = surface.height as f32;
+    let s = surface.dpi_scale;
+    let w = surface.width as f32 / s;
+    let h = surface.height as f32 / s;
     let card = D2D_RECT_F {
-        left: SHADOW_PAD,
-        top: SHADOW_PAD,
-        right: w - SHADOW_PAD,
-        bottom: h - SHADOW_PAD,
+        left: snap_to_pixel(SHADOW_PAD, s),
+        top: snap_to_pixel(SHADOW_PAD, s),
+        right: snap_to_pixel(w - SHADOW_PAD, s),
+        bottom: snap_to_pixel(h - SHADOW_PAD, s),
     };
 
     // Soft shadow + 100% solid opaque white rounded card

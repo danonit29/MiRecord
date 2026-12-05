@@ -2,9 +2,11 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::OnceLock;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -34,6 +36,18 @@ pub fn get_system_dpi_scale() -> f32 {
             1.0
         } else {
             dpi as f32 / 96.0
+        }
+    }
+}
+
+/// Per-window DPI scale factor (supports multi-monitor mixed DPI setups).
+pub fn get_dpi_scale_for_hwnd(hwnd: HWND) -> f32 {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 {
+            get_system_dpi_scale()
+        } else {
+            (dpi as f32 / 96.0).max(1.0)
         }
     }
 }
