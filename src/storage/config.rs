@@ -162,7 +162,7 @@ fn config_file_path() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
-    base.join("mirecord").join("config.ini")
+    base.join("MiRecord").join("config.ini")
 }
 
 impl AppConfig {

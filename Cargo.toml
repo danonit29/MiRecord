@@ -5,7 +5,7 @@ edition = "2021"
 description = "mirecord - Pure Rust lightweight screen recorder for Windows"
 
 [[bin]]
-name = "mirecord"
+name = "MiRecord"
 path = "src/main.rs"
 
 [dependencies]
