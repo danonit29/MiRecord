@@ -46,7 +46,7 @@ impl Default for RecordingOptions {
             engine: EncodingEngine::Auto,
             codec: VideoCodec::H264,
             fps: DEFAULT_TARGET_FPS,
-            quality: QualityPreset::Balanced,
+            quality: QualityPreset::Auto,
             target: CaptureTarget::FullScreen,
         }
     }

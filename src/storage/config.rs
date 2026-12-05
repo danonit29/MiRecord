@@ -94,6 +94,7 @@ impl RecordingMode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QualityPreset {
+    Auto,
     Compact,
     Balanced,
     Ultra,
@@ -102,6 +103,7 @@ pub enum QualityPreset {
 impl QualityPreset {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Compact => "compact",
             Self::Balanced => "balanced",
             Self::Ultra => "ultra",
@@ -111,21 +113,24 @@ impl QualityPreset {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "compact" => Self::Compact,
+            "balanced" => Self::Balanced,
             "ultra" => Self::Ultra,
-            _ => Self::Balanced,
+            _ => Self::Auto,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Auto => "Auto (Adaptive)",
             Self::Compact => "Compact (Light file)",
-            Self::Balanced => "Balanced (Recommended)",
+            Self::Balanced => "Balanced",
             Self::Ultra => "Ultra (High bitrate)",
         }
     }
 
     pub fn vbr_quality(self) -> u32 {
         match self {
+            Self::Auto => 76,
             Self::Compact => 65,
             Self::Balanced => 78,
             Self::Ultra => 90,
@@ -150,7 +155,7 @@ impl Default for AppConfig {
             encoding_engine: EncodingEngine::Auto,
             video_codec: VideoCodec::H264,
             video_fps: 60,
-            quality_preset: QualityPreset::Balanced,
+            quality_preset: QualityPreset::Auto,
             always_on_top: true,
             recording_mode: RecordingMode::FullScreen,
             recent_recordings: Vec::new(),

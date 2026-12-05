@@ -327,6 +327,15 @@ fn build_rows(data: &ContextMenuData<'_>) -> Vec<MenuRowKind> {
                 MenuRowKind::Separator,
                 MenuRowKind::Header("Size & Quality (VBR)".to_string()),
                 MenuRowKind::Action {
+                    label: QualityPreset::Auto.label().to_string(),
+                    right_hint: None,
+                    checked: data.quality_preset == QualityPreset::Auto,
+                    disabled: data.is_recording,
+                    is_danger: false,
+                    has_arrow: false,
+                    action: ContextMenuAction::SetQualityPreset(QualityPreset::Auto),
+                },
+                MenuRowKind::Action {
                     label: QualityPreset::Compact.label().to_string(),
                     right_hint: None,
                     checked: data.quality_preset == QualityPreset::Compact,

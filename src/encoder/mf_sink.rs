@@ -59,7 +59,7 @@ impl MfMp4Sink {
             fps,
             EncodingEngine::Auto,
             VideoCodec::H264,
-            QualityPreset::Balanced,
+            QualityPreset::Auto,
         )
     }
 
@@ -140,13 +140,30 @@ impl MfMp4Sink {
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_tmp.as_ptr()), None, &attrs)
                 .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {}", e))?;
 
-            // 1. Video Output (H.264 / HEVC / AV1 với mức bitrate tối ưu theo QualityPreset)
+            // 1. Video Output (H.264 / HEVC / AV1 với mức bitrate tối ưu theo QualityPreset & độ phân giải)
             let fps_mult = (fps / 30).max(1);
-            let target_bitrate = match quality {
-                QualityPreset::Compact => (width * height * 2 * fps_mult).clamp(2_500_000, 6_000_000),
-                QualityPreset::Balanced => (width * height * 4 * fps_mult).clamp(5_000_000, 14_000_000),
-                QualityPreset::Ultra => (width * height * 10 * fps_mult).clamp(20_000_000, 44_000_000),
+            let pixels = width * height;
+            let codec_factor_num = match codec {
+                VideoCodec::H264 => 10,
+                VideoCodec::Hevc => 7,
+                VideoCodec::Av1 => 6,
             };
+            let base_bitrate = match quality {
+                QualityPreset::Auto => {
+                    // Tự động cân chỉnh theo độ phân giải, FPS và hiệu suất nén của Codec
+                    if pixels <= 1_280 * 720 {
+                        (pixels * 3 * fps_mult).clamp(3_000_000, 6_500_000)
+                    } else if pixels <= 1_920 * 1_080 {
+                        (pixels * 3 * fps_mult).clamp(5_000_000, 10_000_000)
+                    } else {
+                        (pixels * 3 * fps_mult).clamp(10_000_000, 24_000_000)
+                    }
+                }
+                QualityPreset::Compact => (pixels * 2 * fps_mult).clamp(2_500_000, 6_000_000),
+                QualityPreset::Balanced => (pixels * 4 * fps_mult).clamp(5_000_000, 14_000_000),
+                QualityPreset::Ultra => (pixels * 10 * fps_mult).clamp(20_000_000, 44_000_000),
+            };
+            let target_bitrate = (base_bitrate * codec_factor_num / 10).max(2_000_000);
             let subtype = match codec {
                 VideoCodec::H264 => MFVideoFormat_H264,
                 VideoCodec::Hevc => MFVideoFormat_HEVC,
