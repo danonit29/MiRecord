@@ -5,28 +5,36 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::core::PCWSTR;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_RENDER_TARGET_PROPERTIES,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateEllipticRgn, CreateRoundRectRgn, DeleteObject, EndPaint, FillRect,
-    GetStockObject, InvalidateRect, SetBrushOrgEx, SetStretchBltMode, SetWindowRgn,
-    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HALFTONE,
-    HBRUSH, PAINTSTRUCT, SRCCOPY,
+    CreateEllipticRgn, CreateRoundRectRgn, DeleteObject, InvalidateRect, SetWindowRgn,
+    ValidateRect,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    HWND_TOPMOST, IDC_ARROW, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNA, WM_DESTROY, WM_GETMINMAXINFO, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SIZING, WM_TIMER,
-    WM_USER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowRect, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, MINMAXINFO,
+    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_DESTROY,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SIZING, WM_USER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_CAM_CLOSE: u32 = WM_USER + 201;
 const WM_CAM_SHOW: u32 = WM_USER + 202;
 const WM_CAM_HIDE: u32 = WM_USER + 203;
 const WM_CAM_SYNC_SHAPE: u32 = WM_USER + 204;
-const TIMER_POLL_FRAME: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -46,13 +54,12 @@ impl CameraShape {
     }
 }
 
-/// Independent Camera Engine & Resizable PiP Window.
-/// Runs on dedicated threads so webcam capture/rendering never blocks 60 FPS screen recording.
+/// Independent Camera Engine & Resizable PiP Window (GPU-accelerated Direct2D).
 pub struct WebcamPipWindow {
     hwnd_raw: Arc<AtomicIsize>,
     handle: Option<JoinHandle<()>>,
     runner: Option<WebcamRunner>,
-    frame_slot: Arc<Mutex<Option<WebcamFrame>>>,
+    frame_slot: Arc<Mutex<Option<Arc<WebcamFrame>>>>,
     shape: Arc<AtomicU8>,
     mirror: Arc<AtomicBool>,
 }
@@ -98,6 +105,12 @@ impl WebcamPipWindow {
 
     pub fn set_mirror(&self, mirror: bool) {
         self.mirror.store(mirror, Ordering::Release);
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = InvalidateRect(HWND(raw as *mut _), None, false);
+            }
+        }
     }
 
     pub fn is_mirror(&self) -> bool {
@@ -109,11 +122,9 @@ impl WebcamPipWindow {
         let (tx, rx) = bounded(2);
         let slot = Arc::clone(&self.frame_slot);
         let hwnd_ref = Arc::clone(&self.hwnd_raw);
-        let mirror_ref = Arc::clone(&self.mirror);
         self.runner = Some(WebcamRunner::start(device_index, tx));
 
-        // Asynchronous frame forwarding thread (never blocks screen capture or UI)
-        thread::spawn(move || forward_frames(rx, slot, hwnd_ref, mirror_ref));
+        thread::spawn(move || forward_frames(rx, slot, hwnd_ref));
 
         let raw = self.hwnd_raw.load(Ordering::Acquire);
         if raw != 0 {
@@ -156,50 +167,18 @@ impl Drop for WebcamPipWindow {
 
 fn forward_frames(
     rx: Receiver<Result<WebcamFrame, String>>,
-    slot: Arc<Mutex<Option<WebcamFrame>>>,
+    slot: Arc<Mutex<Option<Arc<WebcamFrame>>>>,
     hwnd_raw: Arc<AtomicIsize>,
-    mirror: Arc<AtomicBool>,
 ) {
     while let Ok(res) = rx.recv() {
         if let Ok(mut frame) = res {
-            let do_mirror = mirror.load(Ordering::Acquire);
-            let w = frame.width;
-            let h = frame.height;
-
-            // Convert RGBA -> BGRA and optionally mirror horizontally in one pass
-            if do_mirror && w > 0 {
-                for row in 0..h {
-                    let row_start = row * w * 4;
-                    let row_slice = &mut frame.rgba[row_start..row_start + w * 4];
-                    for x in 0..(w / 2) {
-                        let li = x * 4;
-                        let ri = (w - 1 - x) * 4;
-                        let lb = row_slice[li + 2];
-                        let lg = row_slice[li + 1];
-                        let lr = row_slice[li];
-                        let rb = row_slice[ri + 2];
-                        let rg = row_slice[ri + 1];
-                        let rr = row_slice[ri];
-                        row_slice[li] = rb;
-                        row_slice[li + 1] = rg;
-                        row_slice[li + 2] = rr;
-                        row_slice[ri] = lb;
-                        row_slice[ri + 1] = lg;
-                        row_slice[ri + 2] = lr;
-                    }
-                    if w % 2 == 1 {
-                        let mi = (w / 2) * 4;
-                        row_slice.swap(mi, mi + 2);
-                    }
-                }
-            } else {
-                for px in frame.rgba.chunks_exact_mut(4) {
-                    px.swap(0, 2);
-                }
+            // Convert RGBA -> BGRA (mirror thực hiện trên GPU bằng Matrix3x2)
+            for px in frame.rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
             }
-
+            let arc_frame = Arc::new(frame);
             if let Ok(mut g) = slot.lock() {
-                *g = Some(frame);
+                *g = Some(arc_frame);
             }
             let raw = hwnd_raw.load(Ordering::Acquire);
             if raw != 0 {
@@ -212,9 +191,206 @@ fn forward_frames(
 }
 
 struct PipState {
-    frame_slot: Arc<Mutex<Option<WebcamFrame>>>,
+    frame_slot: Arc<Mutex<Option<Arc<WebcamFrame>>>>,
     shape: Arc<AtomicU8>,
+    mirror: Arc<AtomicBool>,
     dpi_scale: f32,
+    factory: ID2D1Factory,
+    rt: Option<ID2D1HwndRenderTarget>,
+    bitmap: Option<(u32, u32, ID2D1Bitmap)>,
+    last_frame_ptr: usize,
+}
+
+impl PipState {
+    fn ensure_rt(&mut self, hwnd: HWND) -> bool {
+        if self.rt.is_some() {
+            return true;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(hwnd, &mut rc).is_err() {
+                return false;
+            }
+            let w = rc.right.max(1) as u32;
+            let h = rc.bottom.max(1) as u32;
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+            };
+            if let Ok(rt) = self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+                self.rt = Some(rt);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn upload_latest_frame(&mut self) {
+        let maybe_frame = if let Ok(guard) = self.frame_slot.try_lock() {
+            guard.clone()
+        } else {
+            return;
+        };
+        let Some(frame) = maybe_frame else {
+            return;
+        };
+        let ptr_val = Arc::as_ptr(&frame) as usize;
+        if ptr_val == self.last_frame_ptr && self.bitmap.is_some() {
+            return;
+        }
+        let Some(rt) = self.rt.as_ref() else {
+            return;
+        };
+
+        let fw = frame.width as u32;
+        let fh = frame.height as u32;
+        if fw == 0 || fh == 0 {
+            return;
+        }
+
+        let need_new_bmp = self
+            .bitmap
+            .as_ref()
+            .is_none_or(|(bw, bh, _)| *bw != fw || *bh != fh);
+        if need_new_bmp {
+            let bmp_props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            unsafe {
+                if let Ok(bmp) = rt.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: fw,
+                        height: fh,
+                    },
+                    Some(frame.rgba.as_ptr() as *const _),
+                    fw * 4,
+                    &bmp_props,
+                ) {
+                    self.bitmap = Some((fw, fh, bmp));
+                    self.last_frame_ptr = ptr_val;
+                }
+            }
+        } else if let Some((_, _, bmp)) = self.bitmap.as_ref() {
+            unsafe {
+                let _ = bmp.CopyFromMemory(None, frame.rgba.as_ptr() as *const _, fw * 4);
+                self.last_frame_ptr = ptr_val;
+            }
+        }
+    }
+
+    fn render(&mut self, hwnd: HWND) {
+        if !self.ensure_rt(hwnd) {
+            return;
+        }
+        self.upload_latest_frame();
+
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(hwnd, &mut rc).is_err() {
+                return;
+            }
+        }
+        let dst_w = rc.right.max(1) as f32;
+        let dst_h = rc.bottom.max(1) as f32;
+        let do_mirror = self.mirror.load(Ordering::Acquire);
+
+        let Some(rt) = self.rt.as_ref() else {
+            return;
+        };
+
+        unsafe {
+            rt.BeginDraw();
+            if let Some((bw, bh, bmp)) = self.bitmap.as_ref() {
+                let fw = *bw as f32;
+                let fh = *bh as f32;
+                let dst_aspect = dst_w / dst_h;
+                let src_aspect = fw / fh;
+
+                let src_rect = if src_aspect > dst_aspect {
+                    let crop_w = (fh * dst_aspect).clamp(1.0, fw);
+                    let ox = (fw - crop_w) * 0.5;
+                    D2D_RECT_F {
+                        left: ox,
+                        top: 0.0,
+                        right: ox + crop_w,
+                        bottom: fh,
+                    }
+                } else {
+                    let crop_h = (fw / dst_aspect).clamp(1.0, fh);
+                    let oy = (fh - crop_h) * 0.5;
+                    D2D_RECT_F {
+                        left: 0.0,
+                        top: oy,
+                        right: fw,
+                        bottom: oy + crop_h,
+                    }
+                };
+
+                let dst_rect = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: dst_w,
+                    bottom: dst_h,
+                };
+
+                if do_mirror {
+                    let cx = dst_w * 0.5;
+                    let m = Matrix3x2 {
+                        M11: -1.0,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: 1.0,
+                        M31: 2.0 * cx,
+                        M32: 0.0,
+                    };
+                    rt.SetTransform(&m);
+                } else {
+                    rt.SetTransform(&Matrix3x2::identity());
+                }
+
+                rt.DrawBitmap(
+                    bmp,
+                    Some(&dst_rect),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&src_rect),
+                );
+                rt.SetTransform(&Matrix3x2::identity());
+            } else {
+                rt.Clear(Some(&D2D1_COLOR_F {
+                    r: 0.08,
+                    g: 0.08,
+                    b: 0.09,
+                    a: 1.0,
+                }));
+            }
+
+            if rt.EndDraw(None, None).is_err() {
+                // Target bị lost (đổi GPU / sleep): reset để tạo lại ở frame sau
+                self.bitmap = None;
+                self.rt = None;
+            }
+            let _ = ValidateRect(hwnd, None);
+        }
+    }
 }
 
 thread_local! {
@@ -233,7 +409,7 @@ fn apply_pip_window_shape(hwnd: HWND, shape: CameraShape, dpi_scale: f32) {
             CameraShape::Rounded => {
                 let rad = (16.0 * dpi_scale).round() as i32 * 2;
                 let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad);
-                if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, true) == 0 {
+                if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, false) == 0 {
                     let _ = DeleteObject(rgn);
                 }
             }
@@ -242,12 +418,12 @@ fn apply_pip_window_shape(hwnd: HWND, shape: CameraShape, dpi_scale: f32) {
                 let ox = (w - d) / 2;
                 let oy = (h - d) / 2;
                 let rgn = CreateEllipticRgn(ox, oy, ox + d + 1, oy + d + 1);
-                if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, true) == 0 {
+                if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, false) == 0 {
                     let _ = DeleteObject(rgn);
                 }
             }
             CameraShape::Rectangle => {
-                let _ = SetWindowRgn(hwnd, None, true);
+                let _ = SetWindowRgn(hwnd, None, false);
             }
         }
     }
@@ -255,11 +431,16 @@ fn apply_pip_window_shape(hwnd: HWND, shape: CameraShape, dpi_scale: f32) {
 
 fn run_pip_thread(
     hwnd_raw: Arc<AtomicIsize>,
-    frame_slot: Arc<Mutex<Option<WebcamFrame>>>,
+    frame_slot: Arc<Mutex<Option<Arc<WebcamFrame>>>>,
     shape: Arc<AtomicU8>,
-    _mirror: Arc<AtomicBool>,
+    mirror: Arc<AtomicBool>,
 ) {
     unsafe {
+        let Ok(factory) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+        else {
+            return;
+        };
+
         let class_name = to_wide_null("MiRecorderWebcamPipWnd");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -274,14 +455,19 @@ fn run_pip_thread(
         let (sw, sh) = get_primary_screen_size();
         let dpi_scale = get_system_dpi_scale();
         let w = (280.0 * dpi_scale).round() as i32;
-        let h = (210.0 * dpi_scale).round() as i32; // Natural 4:3 default, resizable freely with center-crop
+        let h = (210.0 * dpi_scale).round() as i32;
         let x = (sw as i32 - w - (24.0 * dpi_scale).round() as i32).max(20);
         let y = (sh as i32 - h - (64.0 * dpi_scale).round() as i32).max(20);
 
         let mut st = Box::new(PipState {
             frame_slot,
             shape,
+            mirror,
             dpi_scale,
+            factory,
+            rt: None,
+            bitmap: None,
+            last_frame_ptr: 0,
         });
         let st_ptr = &mut *st as *mut PipState;
 
@@ -329,112 +515,132 @@ unsafe extern "system" fn pip_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
         WM_CAM_SHOW => {
-            PIP_STATE.with(|c| {
-                let ptr = c.get();
-                if !ptr.is_null() {
-                    let st = &*ptr;
-                    let sh = CameraShape::from_u8(st.shape.load(Ordering::Acquire));
-                    apply_pip_window_shape(hwnd, sh, st.dpi_scale);
-                }
-            });
             let _ = ShowWindow(hwnd, SW_SHOWNA);
-            let _ = SetTimer(hwnd, TIMER_POLL_FRAME, 33, None);
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_CAM_HIDE => {
-            let _ = KillTimer(hwnd, TIMER_POLL_FRAME);
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            LRESULT(0)
-        }
-        WM_CAM_SYNC_SHAPE => {
             PIP_STATE.with(|c| {
                 let ptr = c.get();
                 if !ptr.is_null() {
-                    let st = &*ptr;
-                    let sh = CameraShape::from_u8(st.shape.load(Ordering::Acquire));
-                    if sh == CameraShape::Circle {
-                        let mut wr = RECT::default();
-                        if GetWindowRect(hwnd, &mut wr).is_ok() {
-                            let side = (wr.right - wr.left).min(wr.bottom - wr.top).max(160);
-                            let _ = SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                0,
-                                0,
-                                side,
-                                side,
-                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                    }
-                    apply_pip_window_shape(hwnd, sh, st.dpi_scale);
-                    let _ = InvalidateRect(hwnd, None, false);
+                    let st = &mut *ptr;
+                    st.bitmap = None;
+                    st.last_frame_ptr = 0;
                 }
             });
+            let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }
         WM_CAM_CLOSE => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
-        WM_GETMINMAXINFO => {
-            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            mmi.ptMinTrackSize = POINT { x: 140, y: 140 };
-            mmi.ptMaxTrackSize = POINT { x: 960, y: 960 };
-            LRESULT(0)
-        }
-        WM_NCHITTEST => {
-            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut wr = RECT::default();
-            if GetWindowRect(hwnd, &mut wr).is_ok() {
-                let edge = 10;
-                let left = sx < wr.left + edge;
-                let right = sx >= wr.right - edge;
-                let top = sy < wr.top + edge;
-                let bottom = sy >= wr.bottom - edge;
-
-                let hit = match (left, right, top, bottom) {
-                    (true, _, true, _) => HTTOPLEFT,
-                    (_, true, true, _) => HTTOPRIGHT,
-                    (true, _, _, true) => HTBOTTOMLEFT,
-                    (_, true, _, true) => HTBOTTOMRIGHT,
-                    (true, _, _, _) => HTLEFT,
-                    (_, true, _, _) => HTRIGHT,
-                    (_, _, true, _) => HTTOP,
-                    (_, _, _, true) => HTBOTTOM,
-                    _ => HTCAPTION,
-                };
-                return LRESULT(hit as isize);
-            }
-            LRESULT(HTCAPTION as isize)
-        }
-        WM_SIZING => {
-            let mut is_circle = false;
+        WM_CAM_SYNC_SHAPE => {
+            let mut sh = CameraShape::Rounded;
+            let mut scale = 1.0;
             PIP_STATE.with(|c| {
                 let ptr = c.get();
                 if !ptr.is_null() {
                     let st = &*ptr;
-                    is_circle = st.shape.load(Ordering::Acquire) == CameraShape::Circle as u8;
+                    sh = CameraShape::from_u8(st.shape.load(Ordering::Acquire));
+                    scale = st.dpi_scale;
                 }
             });
-            if is_circle {
-                let r = &mut *(lparam.0 as *mut RECT);
-                let w = r.right - r.left;
-                let h = r.bottom - r.top;
-                let side = w.max(h).max(140);
-                r.right = r.left + side;
-                r.bottom = r.top + side;
-                return LRESULT(1);
+            if sh == CameraShape::Circle {
+                let mut wr = RECT::default();
+                if GetWindowRect(hwnd, &mut wr).is_ok() {
+                    let side = (wr.right - wr.left).min(wr.bottom - wr.top).max(120);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        side,
+                        side,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            apply_pip_window_shape(hwnd, sh, scale);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            let mut scale = 1.0;
+            PIP_STATE.with(|c| {
+                let ptr = c.get();
+                if !ptr.is_null() {
+                    scale = (*ptr).dpi_scale;
+                }
+            });
+            mmi.ptMinTrackSize = POINT {
+                x: (120.0 * scale).round() as i32,
+                y: (120.0 * scale).round() as i32,
+            };
+            mmi.ptMaxTrackSize = POINT {
+                x: (1600.0 * scale).round() as i32,
+                y: (1200.0 * scale).round() as i32,
+            };
+            LRESULT(0)
+        }
+        WM_SIZING => {
+            let mut sh = CameraShape::Rounded;
+            PIP_STATE.with(|c| {
+                let ptr = c.get();
+                if !ptr.is_null() {
+                    sh = CameraShape::from_u8((*ptr).shape.load(Ordering::Acquire));
+                }
+            });
+            if sh == CameraShape::Circle {
+                let rect = &mut *(lparam.0 as *mut RECT);
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                let side = w.max(h);
+                rect.right = rect.left + side;
+                rect.bottom = rect.top + side;
+            }
+            LRESULT(1)
+        }
+        WM_NCHITTEST => {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let border = 10;
+                let left = x < rc.left + border;
+                let right = x >= rc.right - border;
+                let top = y < rc.top + border;
+                let bottom = y >= rc.bottom - border;
+                return LRESULT(match (left, right, top, bottom) {
+                    (true, _, true, _) => HTTOPLEFT as isize,
+                    (_, true, true, _) => HTTOPRIGHT as isize,
+                    (true, _, _, true) => HTBOTTOMLEFT as isize,
+                    (_, true, _, true) => HTBOTTOMRIGHT as isize,
+                    (true, _, _, _) => HTLEFT as isize,
+                    (_, true, _, _) => HTRIGHT as isize,
+                    (_, _, true, _) => HTTOP as isize,
+                    (_, _, _, true) => HTBOTTOM as isize,
+                    _ => HTCAPTION as isize,
+                });
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SIZE => {
+            let new_w = (lparam.0 & 0xFFFF) as u32;
+            let new_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             PIP_STATE.with(|c| {
                 let ptr = c.get();
                 if !ptr.is_null() {
-                    let st = &*ptr;
+                    let st = &mut *ptr;
+                    if let Some(rt) = st.rt.as_ref() {
+                        let _ = rt.Resize(&D2D_SIZE_U {
+                            width: new_w.max(1),
+                            height: new_h.max(1),
+                        });
+                    }
                     let sh = CameraShape::from_u8(st.shape.load(Ordering::Acquire));
                     apply_pip_window_shape(hwnd, sh, st.dpi_scale);
                 }
@@ -442,81 +648,13 @@ unsafe extern "system" fn pip_wnd_proc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
-        WM_TIMER => {
-            let _ = InvalidateRect(hwnd, None, false);
-            LRESULT(0)
-        }
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-
-            let mut painted = false;
             PIP_STATE.with(|c| {
                 let ptr = c.get();
                 if !ptr.is_null() {
-                    let st = &*ptr;
-                    if let Ok(guard) = st.frame_slot.try_lock() {
-                        if let Some(frame) = guard.as_ref() {
-                            let dst_w = rc.right.max(1) as f32;
-                            let dst_h = rc.bottom.max(1) as f32;
-                            let fw = frame.width.max(1) as f32;
-                            let fh = frame.height.max(1) as f32;
-
-                            // Center-crop (aspect-fill) so camera is NEVER squished or stretched
-                            let dst_aspect = dst_w / dst_h;
-                            let src_aspect = fw / fh;
-                            let (src_x, src_y, src_w, src_h) = if src_aspect > dst_aspect {
-                                let crop_w = (fh * dst_aspect).round().clamp(1.0, fw);
-                                let ox = ((fw - crop_w) * 0.5).round();
-                                (ox as i32, 0i32, crop_w as i32, frame.height as i32)
-                            } else {
-                                let crop_h = (fw / dst_aspect).round().clamp(1.0, fh);
-                                let oy = ((fh - crop_h) * 0.5).round();
-                                (0i32, oy as i32, frame.width as i32, crop_h as i32)
-                            };
-
-                            let bmi = BITMAPINFO {
-                                bmiHeader: BITMAPINFOHEADER {
-                                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                                    biWidth: frame.width as i32,
-                                    biHeight: -(frame.height as i32),
-                                    biPlanes: 1,
-                                    biBitCount: 32,
-                                    biCompression: BI_RGB.0,
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            };
-                            let _ = SetStretchBltMode(hdc, HALFTONE);
-                            let _ = SetBrushOrgEx(hdc, 0, 0, None);
-                            let _ = StretchDIBits(
-                                hdc,
-                                0,
-                                0,
-                                rc.right,
-                                rc.bottom,
-                                src_x,
-                                src_y,
-                                src_w,
-                                src_h,
-                                Some(frame.rgba.as_ptr() as *const _),
-                                &bmi,
-                                DIB_RGB_COLORS,
-                                SRCCOPY,
-                            );
-                            painted = true;
-                        }
-                    }
+                    (*ptr).render(hwnd);
                 }
             });
-
-            if !painted {
-                let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
-                FillRect(hdc, &rc, black);
-            }
-            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_DESTROY => {
