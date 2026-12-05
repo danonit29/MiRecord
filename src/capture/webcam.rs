@@ -10,8 +10,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFShutdown, MFStartup, MFVideoFormat_RGB32, MFSTARTUP_NOSOCKET,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -188,10 +188,45 @@ fn run_webcam_loop(
                 MFCreateSourceReaderFromMediaSource(&source, reader_attrs.as_ref())
                     .map_err(|e| format!("MFCreateSourceReaderFromMediaSource failed: {}", e))?;
 
+            // Pick the sharpest native HD resolution (up to 1280x720 / 1920x1080) with >= 24fps
+            let mut best_size: Option<(u32, u32)> = None;
+            let mut best_score: u64 = 0;
+            let mut m_idx: u32 = 0;
+            while let Ok(native_type) =
+                reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, m_idx)
+            {
+                m_idx += 1;
+                if let Ok(fs) = native_type.GetUINT64(&MF_MT_FRAME_SIZE) {
+                    let nw = (fs >> 32) as u32;
+                    let nh = (fs & 0xFFFF_FFFF) as u32;
+                    let fps_val = native_type
+                        .GetUINT64(&MF_MT_FRAME_RATE)
+                        .map(|fr| {
+                            let num = (fr >> 32) as u32;
+                            let den = (fr & 0xFFFF_FFFF).max(1) as u32;
+                            num / den
+                        })
+                        .unwrap_or(30);
+                    if nw <= 1920 && nh <= 1080 && fps_val >= 20 {
+                        let area = (nw as u64) * (nh as u64);
+                        // Prefer 720p/1080p at smooth fps
+                        let score = area + if fps_val >= 29 { 50_000 } else { 0 };
+                        if score > best_score {
+                            best_score = score;
+                            best_size = Some((nw, nh));
+                        }
+                    }
+                }
+            }
+
             let rgb_type: IMFMediaType =
                 MFCreateMediaType().map_err(|e| format!("Create RGB32 MediaType failed: {}", e))?;
             let _ = rgb_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
             let _ = rgb_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+            if let Some((bw, bh)) = best_size {
+                let packed = ((bw as u64) << 32) | (bh as u64);
+                let _ = rgb_type.SetUINT64(&MF_MT_FRAME_SIZE, packed);
+            }
             let _ = reader.SetCurrentMediaType(
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                 None,

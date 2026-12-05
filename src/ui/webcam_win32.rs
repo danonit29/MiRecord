@@ -7,8 +7,9 @@ use std::thread::{self, JoinHandle};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, FillRect, GetStockObject, InvalidateRect, StretchDIBits, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, EndPaint, FillRect, GetStockObject, InvalidateRect, SetBrushOrgEx,
+    SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH,
+    DIB_RGB_COLORS, HALFTONE, HBRUSH, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
@@ -143,8 +144,8 @@ fn run_pip_thread(
         RegisterClassExW(&wc);
 
         let (sw, sh) = get_primary_screen_size();
-        let w = 240i32;
-        let h = 180i32;
+        let w = 288i32;
+        let h = 162i32;
         let x = (sw as i32 - w - 24).max(20);
         let y = (sh as i32 - h - 64).max(20);
 
@@ -242,6 +243,8 @@ unsafe extern "system" fn pip_wnd_proc(
                                 },
                                 ..Default::default()
                             };
+                            let _ = SetStretchBltMode(hdc, HALFTONE);
+                            let _ = SetBrushOrgEx(hdc, 0, 0, None);
                             let _ = StretchDIBits(
                                 hdc,
                                 0,

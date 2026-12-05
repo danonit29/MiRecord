@@ -11,8 +11,9 @@ use windows::Win32::Media::MediaFoundation::{
     MFSTARTUP_NOSOCKET, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -78,7 +79,8 @@ impl MfMp4Sink {
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_tmp.as_ptr()), None, &attrs)
                 .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {}", e))?;
 
-            // 1. Video Output (H.264)
+            // 1. Video Output (H.264 High Profile, high bitrate for razor-sharp screen text & webcam)
+            let target_bitrate = (width * height * 10).clamp(16_000_000, 35_000_000);
             let video_out: IMFMediaType = MFCreateMediaType()
                 .map_err(|e| format!("Create video_out MediaType failed: {}", e))?;
             video_out
@@ -88,8 +90,10 @@ impl MfMp4Sink {
                 .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
                 .map_err(|e| format!("Set H264 subtype failed: {}", e))?;
             video_out
-                .SetUINT32(&MF_MT_AVG_BITRATE, 8_000_000)
+                .SetUINT32(&MF_MT_AVG_BITRATE, target_bitrate)
                 .map_err(|e| format!("Set bitrate failed: {}", e))?;
+            let _ = video_out.SetUINT32(&MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
+            let _ = video_out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps * 2);
             video_out
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 .map_err(|e| format!("Set interlace failed: {}", e))?;
