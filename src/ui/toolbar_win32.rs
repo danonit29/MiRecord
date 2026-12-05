@@ -1109,6 +1109,13 @@ impl AppState {
     }
 
     fn on_timer_tick(&mut self) {
+        if self.webcam_on && self.webcam_pip.take_user_closed() {
+            self.webcam_on = false;
+            self.sync_webcam();
+            self.redraw_toolbar();
+            self.redraw_popover();
+        }
+
         if self.annotation_overlay.take_esc_pressed()
             || (self.annotation_on && is_escape_key_down())
         {

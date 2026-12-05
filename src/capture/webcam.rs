@@ -1,16 +1,17 @@
-use crossbeam_channel::Sender;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader, MFCreateAttributes,
     MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
     MFShutdown, MFStartup, MFVideoFormat_RGB32, MFSTARTUP_NOSOCKET,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_LOW_LATENCY, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
 use windows::Win32::System::Com::{
@@ -23,11 +24,10 @@ pub struct WebcamDevice {
     pub index: usize,
 }
 
-#[derive(Clone)]
 pub struct WebcamFrame {
     pub width: usize,
     pub height: usize,
-    pub rgba: Vec<u8>,
+    pub bgra: Vec<u8>,
 }
 
 /// Liệt kê danh sách thiết bị Webcam trên máy thông qua Windows Media Foundation.
@@ -103,15 +103,14 @@ pub struct WebcamRunner {
 impl WebcamRunner {
     pub fn start(
         device_index: usize,
-        tx: Sender<Result<WebcamFrame, String>>,
+        frame_slot: Arc<Mutex<Option<Arc<WebcamFrame>>>>,
+        notify_hwnd: Arc<AtomicIsize>,
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
 
         let handle = thread::spawn(move || {
-            if let Err(err) = run_webcam_loop(device_index, &stop_clone, &tx) {
-                let _ = tx.try_send(Err(err));
-            }
+            let _ = run_webcam_loop(device_index, &stop_clone, &frame_slot, &notify_hwnd);
         });
 
         Self {
@@ -137,7 +136,8 @@ impl Drop for WebcamRunner {
 fn run_webcam_loop(
     device_index: usize,
     stop_flag: &AtomicBool,
-    tx: &Sender<Result<WebcamFrame, String>>,
+    frame_slot: &Arc<Mutex<Option<Arc<WebcamFrame>>>>,
+    notify_hwnd: &Arc<AtomicIsize>,
 ) -> Result<(), String> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -178,17 +178,18 @@ fn run_webcam_loop(
             CoTaskMemFree(Some(pp_devices as *const _));
 
             let mut reader_attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut reader_attrs, 1)
+            MFCreateAttributes(&mut reader_attrs, 2)
                 .map_err(|e| format!("Create reader attrs failed: {}", e))?;
             if let Some(ra) = reader_attrs.as_ref() {
                 let _ = ra.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+                let _ = ra.SetUINT32(&MF_LOW_LATENCY, 1);
             }
 
             let reader: IMFSourceReader =
                 MFCreateSourceReaderFromMediaSource(&source, reader_attrs.as_ref())
                     .map_err(|e| format!("MFCreateSourceReaderFromMediaSource failed: {}", e))?;
 
-            // Pick the sharpest native HD resolution (up to 1280x720 / 1920x1080) with >= 20fps
+            // Ưu tiên chuẩn mượt >= 29fps (720p/1080p) trước các chế độ FPS thấp gây trễ
             let mut best_native: Option<IMFMediaType> = None;
             let mut best_size: Option<(u32, u32)> = None;
             let mut best_score: u64 = 0;
@@ -210,7 +211,12 @@ fn run_webcam_loop(
                         .unwrap_or(30);
                     if nw <= 1920 && nh <= 1080 && fps_val >= 20 {
                         let area = (nw as u64) * (nh as u64);
-                        let score = area + if fps_val >= 29 { 50_000 } else { 0 };
+                        let fps_bonus = if fps_val >= 29 {
+                            2_000_000 + (fps_val as u64) * 10_000
+                        } else {
+                            (fps_val as u64) * 5_000
+                        };
+                        let score = area + fps_bonus;
                         if score > best_score {
                             best_score = score;
                             best_size = Some((nw, nh));
@@ -278,19 +284,20 @@ fn run_webcam_loop(
                         {
                             let expected = width * height * 4;
                             if (cur_len as usize) >= expected && !data_ptr.is_null() {
-                                let bgra = std::slice::from_raw_parts(data_ptr, expected);
-                                let mut rgba = vec![0u8; expected];
-                                for i in (0..expected).step_by(4) {
-                                    rgba[i] = bgra[i + 2];
-                                    rgba[i + 1] = bgra[i + 1];
-                                    rgba[i + 2] = bgra[i];
-                                    rgba[i + 3] = 255;
-                                }
-                                let _ = tx.try_send(Ok(WebcamFrame {
+                                // Truyền thẳng BGRA vào Direct2D (zero channel-swap overhead)
+                                let bgra = std::slice::from_raw_parts(data_ptr, expected).to_vec();
+                                let arc_frame = Arc::new(WebcamFrame {
                                     width,
                                     height,
-                                    rgba,
-                                }));
+                                    bgra,
+                                });
+                                if let Ok(mut g) = frame_slot.lock() {
+                                    *g = Some(arc_frame);
+                                }
+                                let raw = notify_hwnd.load(Ordering::Acquire);
+                                if raw != 0 {
+                                    let _ = InvalidateRect(HWND(raw as *mut _), None, false);
+                                }
                             }
                             let _ = buffer.Unlock();
                         }
