@@ -1,6 +1,6 @@
 use crate::capture::webcam::WebcamDevice;
 use crate::platform::win32::{
-    apply_rounded_window_region, exclude_window_from_capture_by_title, get_system_dpi_scale,
+    apply_rounded_window_region, exclude_window_from_capture_by_title,
 };
 use egui::{
     Color32, Context, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, ViewportBuilder,
@@ -48,16 +48,28 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
 
     // Background drag layer spanning the entire toolbar so dragging anywhere moves the bar.
     let full_rect = ui.max_rect();
-    let bg_drag = ui.interact(full_rect, ui.id().with("toolbar_drag_anywhere"), Sense::drag());
-    let drag_by_motion = ui.ctx().input(|i| {
-        i.pointer.primary_down()
+    let drag_id = ui.id().with("toolbar_drag_anywhere");
+    let bg_drag = ui.interact(full_rect, drag_id, Sense::drag());
+
+    let (primary_down, drag_by_motion) = ui.ctx().input(|i| {
+        let down = i.pointer.primary_down();
+        let moved = down
             && i.pointer.hover_pos().is_some_and(|p| full_rect.contains(p))
             && i.pointer
                 .press_origin()
                 .zip(i.pointer.interact_pos())
-                .is_some_and(|(orig, cur)| orig.distance(cur) > 3.5)
+                .is_some_and(|(orig, cur)| orig.distance(cur) > 3.5);
+        (down, moved)
     });
-    if bg_drag.drag_started() || drag_by_motion {
+
+    let fired_id = ui.id().with("toolbar_drag_fired");
+    let already_fired = ui.data(|d| d.get_temp::<bool>(fired_id).unwrap_or(false));
+    if !primary_down {
+        if already_fired {
+            ui.data_mut(|d| d.insert_temp(fired_id, false));
+        }
+    } else if !already_fired && (bg_drag.drag_started() || drag_by_motion) {
+        ui.data_mut(|d| d.insert_temp(fired_id, true));
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
     }
 
@@ -398,18 +410,18 @@ pub fn show_settings_popover(
     let builder = ViewportBuilder::default()
         .with_title(POPOVER_WINDOW_TITLE)
         .with_decorations(false)
-        .with_transparent(true)
+        .with_transparent(false)
         .with_always_on_top()
         .with_resizable(false)
         .with_position(pos)
         .with_inner_size(Vec2::new(pop_w, pop_h));
 
     let mut close_now = false;
-    let dpi_scale = get_system_dpi_scale();
 
     ctx.show_viewport_immediate(vp_id, builder, |ctx, _| {
+        let ppp = ctx.pixels_per_point();
         let _ = exclude_window_from_capture_by_title(POPOVER_WINDOW_TITLE);
-        let _ = apply_rounded_window_region(POPOVER_WINDOW_TITLE, (14.0 * dpi_scale) as i32);
+        let _ = apply_rounded_window_region(POPOVER_WINDOW_TITLE, (14.0 * ppp).round() as i32);
 
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         if focused {

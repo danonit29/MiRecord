@@ -10,10 +10,33 @@ mod storage;
 mod ui;
 
 use crate::app::{MiRecorderApp, TOOLBAR_WINDOW_TITLE};
-use crate::platform::win32::get_logical_screen_size;
-use egui::{Pos2, Vec2, ViewportBuilder};
+use crate::platform::win32::{enable_per_monitor_dpi_awareness, get_logical_screen_size};
+use egui::{FontData, FontDefinitions, FontFamily, Pos2, Vec2, ViewportBuilder};
+
+fn install_crisp_windows_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    if let Ok(segoe) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts
+            .font_data
+            .insert("segoe_ui".to_owned(), FontData::from_owned(segoe));
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+            list.insert(0, "segoe_ui".to_owned());
+        }
+    }
+    if let Ok(consolas) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+        fonts
+            .font_data
+            .insert("consolas".to_owned(), FontData::from_owned(consolas));
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
+            list.insert(0, "consolas".to_owned());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
 
 fn main() -> eframe::Result<()> {
+    enable_per_monitor_dpi_awareness();
+
     let (screen_w, screen_h) = get_logical_screen_size();
     let toolbar_w = 430.0;
     let toolbar_h = 48.0;
@@ -24,7 +47,7 @@ fn main() -> eframe::Result<()> {
         viewport: ViewportBuilder::default()
             .with_title(TOOLBAR_WINDOW_TITLE)
             .with_decorations(false)
-            .with_transparent(true)
+            .with_transparent(false)
             .with_always_on_top()
             .with_resizable(false)
             .with_inner_size(Vec2::new(toolbar_w, toolbar_h))
@@ -35,6 +58,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         TOOLBAR_WINDOW_TITLE,
         options,
-        Box::new(|_cc| Ok(Box::new(MiRecorderApp::new()))),
+        Box::new(|cc| {
+            install_crisp_windows_fonts(&cc.egui_ctx);
+            Ok(Box::new(MiRecorderApp::new()))
+        }),
     )
 }

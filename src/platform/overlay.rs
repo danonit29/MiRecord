@@ -1,5 +1,5 @@
 use crate::platform::win32::{
-    bring_window_topmost_by_title, get_primary_screen_size, to_wide_null,
+    bring_window_topmost_by_title, get_primary_screen_size, get_system_dpi_scale, to_wide_null,
 };
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -166,7 +166,8 @@ fn run_countdown_thread(shared: Arc<CountdownShared>) {
         RegisterClassExW(&wc);
 
         let (sw, sh) = get_primary_screen_size();
-        let size = 260i32;
+        let dpi_scale = get_system_dpi_scale();
+        let size = (220.0 * dpi_scale).round() as i32;
         let pos_x = ((sw as i32 - size) / 2).max(0);
         let pos_y = ((sh as i32 - size) / 2).max(0);
 
@@ -353,23 +354,31 @@ fn render_countdown_digit(dst_pixels: *mut u32, size: i32, digit: u32) {
         }
         let _ = DeleteObject(hi_bmp);
 
-        // Composite subtle dark shadow (+3, +4) + pure white digit (premultiplied BGRA)
-        let shadow_dx = 3i32;
-        let shadow_dy = 4i32;
+        // Composite crisp pure white digit with a tight 1px dark rim (no offset ghost shadow)
         for y in 0..size {
             for x in 0..size {
                 let idx = (y * size + x) as usize;
-                let fg_a = mask[idx] as f32 / 255.0;
+                let fg_a = (mask[idx] as f32 / 255.0).powf(0.85);
 
-                let sx = x - shadow_dx;
-                let sy = y - shadow_dy;
-                let sh_a = if sx >= 0 && sx < size && sy >= 0 && sy < size {
-                    (mask[(sy * size + sx) as usize] as f32 / 255.0) * 0.45
-                } else {
-                    0.0
-                };
-
-                let out_a = (fg_a + sh_a * (1.0 - fg_a)).clamp(0.0, 1.0);
+                let mut rim_max = 0.0_f32;
+                for oy in -1..=1 {
+                    let ny = y + oy;
+                    if ny < 0 || ny >= size {
+                        continue;
+                    }
+                    for ox in -1..=1 {
+                        let nx = x + ox;
+                        if nx < 0 || nx >= size {
+                            continue;
+                        }
+                        let neighbor_a = mask[(ny * size + nx) as usize] as f32 / 255.0;
+                        if neighbor_a > rim_max {
+                            rim_max = neighbor_a;
+                        }
+                    }
+                }
+                let halo_a = rim_max * 0.28;
+                let out_a = (fg_a + halo_a * (1.0 - fg_a)).clamp(0.0, 1.0);
                 if out_a <= 0.002 {
                     continue;
                 }

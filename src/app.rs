@@ -3,8 +3,7 @@ use crate::capture::webcam::{list_webcams, WebcamDevice, WebcamFrame, WebcamRunn
 use crate::platform::overlay::{AnnotationOverlay, CountdownOverlay};
 use crate::platform::win32::{
     apply_rounded_window_region, exclude_window_from_capture_by_title, get_logical_screen_size,
-    get_system_dpi_scale, is_escape_key_down, minimize_window_by_title,
-    play_recording_start_chime,
+    is_escape_key_down, minimize_window_by_title, play_recording_start_chime,
 };
 use crate::recorder::RecordingSession;
 use crate::ui::toolbar::{
@@ -44,9 +43,10 @@ pub struct MiRecorderApp {
     webcam_pip: WebcamPipState,
 
     capture_excluded_applied: bool,
-    rounded_region_applied: bool,
+    last_rounded_radius_px: Option<i32>,
     screen_size: (f32, f32),
     last_status: Option<String>,
+    status_dirty: bool,
 }
 
 impl MiRecorderApp {
@@ -88,9 +88,10 @@ impl MiRecorderApp {
             webcam_rx: None,
             webcam_pip: WebcamPipState::default(),
             capture_excluded_applied: false,
-            rounded_region_applied: false,
+            last_rounded_radius_px: None,
             screen_size: (sw, sh),
             last_status: None,
+            status_dirty: false,
         }
     }
 
@@ -104,15 +105,20 @@ impl MiRecorderApp {
         );
     }
 
+    fn set_status(&mut self, msg: Option<String>) {
+        self.last_status = msg;
+        self.status_dirty = true;
+    }
+
     fn start_recording(&mut self) {
         self.sync_audio_params();
         match RecordingSession::start(Arc::clone(&self.audio_params)) {
             Ok(sess) => {
                 self.session = Some(sess);
-                self.last_status = None;
+                self.set_status(None);
             }
             Err(err) => {
-                self.last_status = Some(format!("Record error: {}", err));
+                self.set_status(Some(format!("Record error: {}", err)));
             }
         }
     }
@@ -123,10 +129,10 @@ impl MiRecorderApp {
         if let Some(sess) = self.session.take() {
             match sess.stop_and_save() {
                 Ok(saved_path) => {
-                    self.last_status = Some(format!("Saved: {}", saved_path.display()));
+                    self.set_status(Some(format!("Saved: {}", saved_path.display())));
                 }
                 Err(err) => {
-                    self.last_status = Some(format!("Save error: {}", err));
+                    self.set_status(Some(format!("Save error: {}", err)));
                 }
             }
         }
@@ -173,22 +179,30 @@ impl Drop for MiRecorderApp {
 }
 
 impl eframe::App for MiRecorderApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
-    }
-
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Apply capture exclusion and true rounded pill region once HWND exists
+        // Apply capture exclusion once HWND exists
         if !self.capture_excluded_applied {
             if exclude_window_from_capture_by_title(TOOLBAR_WINDOW_TITLE) {
                 self.capture_excluded_applied = true;
             }
         }
-        if !self.rounded_region_applied {
-            let scale = get_system_dpi_scale();
-            if apply_rounded_window_region(TOOLBAR_WINDOW_TITLE, (24.0 * scale) as i32) {
-                self.rounded_region_applied = true;
+
+        // Apply crisp Win32 rounded pill clipping only when DPI changes
+        let radius_px = (24.0 * ctx.pixels_per_point()).round() as i32;
+        if self.last_rounded_radius_px != Some(radius_px) {
+            if apply_rounded_window_region(TOOLBAR_WINDOW_TITLE, radius_px) {
+                self.last_rounded_radius_px = Some(radius_px);
             }
+        }
+
+        // Update window title only when status actually changed
+        if self.status_dirty {
+            self.status_dirty = false;
+            let title = match &self.last_status {
+                Some(status) => format!("{} - {}", TOOLBAR_WINDOW_TITLE, status),
+                None => TOOLBAR_WINDOW_TITLE.to_string(),
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
         // Handle ESC globally for annotation mode or countdown cancellation
@@ -261,14 +275,7 @@ impl eframe::App for MiRecorderApp {
                     annotation_on: &mut self.annotation_on,
                     active_popover: &mut self.active_popover,
                 };
-                let act = render_toolbar(ui, &mut view_state);
-
-                if let Some(status) = &self.last_status {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
-                        format!("{} - {}", TOOLBAR_WINDOW_TITLE, status),
-                    ));
-                }
-                act
+                render_toolbar(ui, &mut view_state)
             })
             .inner;
 
@@ -359,12 +366,13 @@ impl eframe::App for MiRecorderApp {
             self.screen_size.1,
         );
 
+        // Repaint only when active (no idle repaint loop that causes jitter)
         if self.countdown_started_at.is_some() {
             ctx.request_repaint_after(Duration::from_millis(25));
-        } else if is_recording || self.webcam_on || self.active_popover.is_some() || self.annotation_on {
+        } else if self.webcam_on {
             ctx.request_repaint_after(Duration::from_millis(33));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(120));
+        } else if is_recording || self.annotation_on {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 }
