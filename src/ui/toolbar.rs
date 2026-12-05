@@ -1,5 +1,7 @@
 use crate::capture::webcam::WebcamDevice;
-use crate::platform::win32::exclude_window_from_capture_by_title;
+use crate::platform::win32::{
+    apply_rounded_window_region, exclude_window_from_capture_by_title, get_system_dpi_scale,
+};
 use egui::{
     Color32, Context, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, ViewportBuilder,
     ViewportCommand, ViewportId,
@@ -36,11 +38,28 @@ pub struct ToolbarActions {
     pub toggle_webcam: bool,
     pub refresh_webcams: bool,
     pub minimize: bool,
+    pub popover_opened: bool,
 }
 
-/// Minimalist floating toolbar matching the reference design (100% English ASCII UI).
+/// Minimalist pill-shaped floating toolbar: drag from anywhere, 100% English ASCII UI.
 pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarActions {
     let mut actions = ToolbarActions::default();
+    ui.style_mut().interaction.selectable_labels = false;
+
+    // Background drag layer spanning the entire toolbar so dragging anywhere moves the bar.
+    let full_rect = ui.max_rect();
+    let bg_drag = ui.interact(full_rect, ui.id().with("toolbar_drag_anywhere"), Sense::drag());
+    let drag_by_motion = ui.ctx().input(|i| {
+        i.pointer.primary_down()
+            && i.pointer.hover_pos().is_some_and(|p| full_rect.contains(p))
+            && i.pointer
+                .press_origin()
+                .zip(i.pointer.interact_pos())
+                .is_some_and(|(orig, cur)| orig.distance(cur) > 3.5)
+    });
+    if bg_drag.drag_started() || drag_by_motion {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
 
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
@@ -132,7 +151,7 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
 
         ui.add_space(2.0);
 
-        // 4. Drag grip (dotted pattern)
+        // 4. Visual drag grip dots
         let (grip_rect, grip_resp) = ui.allocate_exact_size(Vec2::new(14.0, 28.0), Sense::drag());
         let grip_painter = ui.painter();
         let dot_color = Color32::from_rgb(203, 213, 225);
@@ -146,7 +165,7 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
         if grip_resp.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        grip_resp.on_hover_text("Drag to move");
+        grip_resp.on_hover_text("Drag anywhere to move");
 
         // 5. System Audio button + volume dropdown arrow
         let sys_on = *state.system_audio_on;
@@ -190,11 +209,13 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
             if draw_dropdown_arrow(
                 ui,
                 *state.active_popover == Some(ActivePopover::SystemAudio),
-                "System volume",
+                "Audio volume settings",
             )
             .clicked()
             {
-                toggle_popover(state.active_popover, ActivePopover::SystemAudio);
+                if toggle_popover(state.active_popover, ActivePopover::SystemAudio) {
+                    actions.popover_opened = true;
+                }
             }
         });
 
@@ -231,11 +252,13 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
             if draw_dropdown_arrow(
                 ui,
                 *state.active_popover == Some(ActivePopover::Microphone),
-                "Mic gain & boost",
+                "Mic gain & far-field boost",
             )
             .clicked()
             {
-                toggle_popover(state.active_popover, ActivePopover::Microphone);
+                if toggle_popover(state.active_popover, ActivePopover::Microphone) {
+                    actions.popover_opened = true;
+                }
             }
         });
 
@@ -274,7 +297,9 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
             .clicked()
             {
                 actions.refresh_webcams = true;
-                toggle_popover(state.active_popover, ActivePopover::Webcam);
+                if toggle_popover(state.active_popover, ActivePopover::Webcam) {
+                    actions.popover_opened = true;
+                }
             }
         });
 
@@ -284,7 +309,7 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
             ui,
             24.0,
             if pen_on {
-                "Draw: ON (ESC exit)"
+                "Draw: ON (Right-click clear, ESC exit)"
             } else {
                 "Draw on screen"
             },
@@ -321,7 +346,7 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
             actions.minimize = true;
         }
 
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     });
 
     actions
@@ -329,37 +354,42 @@ pub fn render_toolbar(ui: &mut Ui, state: &mut ToolbarViewState<'_>) -> ToolbarA
 
 pub struct PopoverResult {
     pub switch_webcam: Option<usize>,
+    pub toggle_webcam: bool,
 }
 
-/// Separate child viewport popover below the toolbar so sliders & menus are never clipped by the 48px bar.
+/// User-friendly rounded settings popover below the toolbar with toggle switches & quick presets.
 pub fn show_settings_popover(
     ctx: &Context,
     active_popover: &mut Option<ActivePopover>,
+    popover_had_focus: &mut bool,
     toolbar_outer_rect: Option<Rect>,
     system_audio_on: &mut bool,
     system_volume: &mut f32,
     mic_on: &mut bool,
     mic_gain: &mut f32,
     mic_far_field_boost: &mut bool,
+    webcam_on: &mut bool,
     webcams: &[WebcamDevice],
     selected_webcam: &mut usize,
 ) -> PopoverResult {
     let mut result = PopoverResult {
         switch_webcam: None,
+        toggle_webcam: false,
     };
 
     let Some(kind) = *active_popover else {
+        *popover_had_focus = false;
         return result;
     };
 
     let (pop_w, pop_h, x_offset) = match kind {
-        ActivePopover::SystemAudio => (250.0, 122.0, 130.0),
-        ActivePopover::Microphone => (270.0, 168.0, 165.0),
-        ActivePopover::Webcam => (240.0, 136.0, 190.0),
+        ActivePopover::SystemAudio => (280.0, 148.0, 125.0),
+        ActivePopover::Microphone => (304.0, 222.0, 145.0),
+        ActivePopover::Webcam => (264.0, 166.0, 185.0),
     };
 
     let pos = if let Some(r) = toolbar_outer_rect {
-        Pos2::new((r.left() + x_offset).max(8.0), r.bottom() + 6.0)
+        Pos2::new((r.left() + x_offset).max(8.0), r.bottom() + 8.0)
     } else {
         Pos2::new(200.0, 80.0)
     };
@@ -368,109 +398,209 @@ pub fn show_settings_popover(
     let builder = ViewportBuilder::default()
         .with_title(POPOVER_WINDOW_TITLE)
         .with_decorations(false)
+        .with_transparent(true)
         .with_always_on_top()
         .with_resizable(false)
         .with_position(pos)
         .with_inner_size(Vec2::new(pop_w, pop_h));
 
     let mut close_now = false;
+    let dpi_scale = get_system_dpi_scale();
 
     ctx.show_viewport_immediate(vp_id, builder, |ctx, _| {
         let _ = exclude_window_from_capture_by_title(POPOVER_WINDOW_TITLE);
+        let _ = apply_rounded_window_region(POPOVER_WINDOW_TITLE, (14.0 * dpi_scale) as i32);
+
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        if focused {
+            *popover_had_focus = true;
+        } else if *popover_had_focus {
+            close_now = true;
+        }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             close_now = true;
         }
 
+        // Modern light theme visuals for sliders & buttons
+        let mut visuals = egui::Visuals::light();
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(241, 245, 249);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(226, 232, 240);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(239, 68, 68);
+        visuals.selection.bg_fill = Color32::from_rgb(239, 68, 68);
+        ctx.set_visuals(visuals);
+
         let frame = egui::Frame::none()
             .fill(Color32::WHITE)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225)))
-            .rounding(6.0)
-            .inner_margin(egui::Margin::same(10.0));
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240)))
+            .rounding(14.0)
+            .inner_margin(egui::Margin::same(14.0));
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            ui.visuals_mut().override_text_color = Some(Color32::from_rgb(31, 41, 55));
+            ui.style_mut().spacing.slider_width = pop_w - 92.0;
 
             match kind {
                 ActivePopover::SystemAudio => {
                     ui.horizontal(|ui| {
-                        ui.strong("System Audio");
+                        ui.label(
+                            egui::RichText::new("Screen Audio")
+                                .strong()
+                                .size(14.0)
+                                .color(Color32::from_rgb(15, 23, 42)),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("X").clicked() {
-                                close_now = true;
-                            }
+                            draw_toggle_switch(ui, system_audio_on);
                         });
                     });
-                    ui.separator();
-                    ui.checkbox(system_audio_on, "Record screen audio");
-                    ui.add_space(4.0);
+
+                    ui.add_space(10.0);
+
                     let mut pct = (*system_volume * 100.0).round();
                     ui.horizontal(|ui| {
-                        ui.label("Volume:");
-                        if ui
-                            .add(egui::Slider::new(&mut pct, 0.0..=200.0).suffix("%"))
-                            .changed()
-                        {
+                        let slider = egui::Slider::new(&mut pct, 0.0..=200.0)
+                            .show_value(false)
+                            .trailing_fill(true);
+                        if ui.add_enabled(*system_audio_on, slider).changed() {
                             *system_volume = (pct / 100.0).clamp(0.0, 2.0);
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{}%", pct as u32))
+                                    .font(FontId::monospace(13.0))
+                                    .strong()
+                                    .color(Color32::from_rgb(51, 65, 85)),
+                            );
+                        });
                     });
-                    ui.add_space(2.0);
-                    if ui.small_button("Reset 100%").clicked() {
-                        *system_volume = 1.0;
-                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if draw_preset_chip(ui, "Mute", !*system_audio_on).clicked() {
+                            *system_audio_on = false;
+                        }
+                        for (label, val) in [("50%", 0.5_f32), ("100%", 1.0_f32), ("150%", 1.5_f32)] {
+                            let active = *system_audio_on && (*system_volume - val).abs() < 0.05;
+                            if draw_preset_chip(ui, label, active).clicked() {
+                                *system_audio_on = true;
+                                *system_volume = val;
+                            }
+                        }
+                    });
                 }
                 ActivePopover::Microphone => {
                     ui.horizontal(|ui| {
-                        ui.strong("Microphone & Far-Field Boost");
+                        ui.label(
+                            egui::RichText::new("Microphone")
+                                .strong()
+                                .size(14.0)
+                                .color(Color32::from_rgb(15, 23, 42)),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("X").clicked() {
-                                close_now = true;
-                            }
+                            draw_toggle_switch(ui, mic_on);
                         });
                     });
-                    ui.separator();
-                    ui.checkbox(mic_on, "Record microphone");
-                    ui.add_space(4.0);
+
+                    ui.add_space(10.0);
+
                     let mut pct = (*mic_gain * 100.0).round();
                     ui.horizontal(|ui| {
-                        ui.label("Mic Gain:");
-                        if ui
-                            .add(egui::Slider::new(&mut pct, 0.0..=400.0).suffix("%"))
-                            .changed()
-                        {
+                        let slider = egui::Slider::new(&mut pct, 0.0..=400.0)
+                            .show_value(false)
+                            .trailing_fill(true);
+                        if ui.add_enabled(*mic_on, slider).changed() {
                             *mic_gain = (pct / 100.0).clamp(0.0, 4.0);
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{}%", pct as u32))
+                                    .font(FontId::monospace(13.0))
+                                    .strong()
+                                    .color(Color32::from_rgb(51, 65, 85)),
+                            );
+                        });
                     });
-                    ui.add_space(4.0);
-                    ui.checkbox(mic_far_field_boost, "Far-Field Voice Boost (Auto Gain)");
-                    ui.label(
-                        egui::RichText::new("Amplifies distant voice clearly without clipping.")
-                            .size(11.0)
-                            .color(Color32::from_rgb(107, 114, 128)),
-                    );
-                    ui.add_space(2.0);
-                    if ui.small_button("Reset 150%").clicked() {
-                        *mic_gain = 1.5;
-                        *mic_far_field_boost = true;
-                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (label, val) in [
+                            ("Near", 1.0_f32),
+                            ("Normal", 1.5_f32),
+                            ("Far", 2.5_f32),
+                            ("Room", 3.5_f32),
+                        ] {
+                            let active = *mic_on && (*mic_gain - val).abs() < 0.15;
+                            if draw_preset_chip(ui, label, active).clicked() {
+                                *mic_on = true;
+                                *mic_gain = val;
+                            }
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Soft card for Far-Field Voice Boost
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(248, 250, 252))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240)))
+                        .rounding(10.0)
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Far-Field Voice Boost")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(Color32::from_rgb(30, 41, 59)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("Auto-lifts distant speech cleanly")
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(100, 116, 139)),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        draw_toggle_switch(ui, mic_far_field_boost);
+                                    },
+                                );
+                            });
+                        });
                 }
                 ActivePopover::Webcam => {
                     ui.horizontal(|ui| {
-                        ui.strong("Select Webcam");
+                        ui.label(
+                            egui::RichText::new("Webcam")
+                                .strong()
+                                .size(14.0)
+                                .color(Color32::from_rgb(15, 23, 42)),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("X").clicked() {
-                                close_now = true;
+                            if draw_toggle_switch(ui, webcam_on).clicked() {
+                                result.toggle_webcam = true;
                             }
                         });
                     });
-                    ui.separator();
+
+                    ui.add_space(8.0);
+
                     if webcams.is_empty() {
-                        ui.label("No webcam detected.");
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                egui::RichText::new("No webcam detected on this PC.")
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(100, 116, 139)),
+                            );
+                        });
                     } else {
                         egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
                             for cam in webcams {
                                 let is_sel = *selected_webcam == cam.index;
-                                if ui.selectable_label(is_sel, &cam.name).clicked() {
+                                if draw_device_row(ui, &cam.name, is_sel).clicked() {
                                     *selected_webcam = cam.index;
                                     result.switch_webcam = Some(cam.index);
                                     close_now = true;
@@ -485,24 +615,100 @@ pub fn show_settings_popover(
 
     if close_now {
         *active_popover = None;
+        *popover_had_focus = false;
     }
 
     result
 }
 
-fn toggle_popover(slot: &mut Option<ActivePopover>, target: ActivePopover) {
+fn toggle_popover(slot: &mut Option<ActivePopover>, target: ActivePopover) -> bool {
     if *slot == Some(target) {
         *slot = None;
+        false
     } else {
         *slot = Some(target);
+        true
     }
 }
 
+fn draw_toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
+    let desired_size = Vec2::new(38.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired_size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let bg = if *on {
+        Color32::from_rgb(239, 68, 68)
+    } else {
+        Color32::from_rgb(203, 213, 225)
+    };
+    let radius = rect.height() * 0.5;
+    ui.painter().rect_filled(rect, radius, bg);
+    let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+    ui.painter().circle_filled(
+        Pos2::new(knob_x, rect.center().y),
+        radius - 3.0,
+        Color32::WHITE,
+    );
+    resp
+}
+
+fn draw_preset_chip(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let (bg, fg, border) = if active {
+        (
+            Color32::from_rgb(254, 226, 226),
+            Color32::from_rgb(185, 28, 28),
+            Color32::from_rgb(248, 113, 113),
+        )
+    } else {
+        (
+            Color32::from_rgb(241, 245, 249),
+            Color32::from_rgb(51, 65, 85),
+            Color32::from_rgb(226, 232, 240),
+        )
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).size(12.0).color(fg))
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .rounding(8.0)
+        .min_size(Vec2::new(56.0, 26.0));
+    ui.add(btn)
+}
+
+fn draw_device_row(ui: &mut Ui, name: &str, selected: bool) -> Response {
+    let (bg, fg, border) = if selected {
+        (
+            Color32::from_rgb(254, 242, 242),
+            Color32::from_rgb(185, 28, 28),
+            Color32::from_rgb(252, 165, 165),
+        )
+    } else {
+        (
+            Color32::from_rgb(248, 250, 252),
+            Color32::from_rgb(30, 41, 59),
+            Color32::from_rgb(226, 232, 240),
+        )
+    };
+    let text = if selected {
+        format!("* {}", name)
+    } else {
+        name.to_string()
+    };
+    let btn = egui::Button::new(egui::RichText::new(text).size(12.5).color(fg))
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .rounding(8.0)
+        .min_size(Vec2::new(ui.available_width(), 30.0));
+    ui.add(btn)
+}
+
 fn draw_dropdown_arrow(ui: &mut Ui, active: bool, tooltip: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(11.0, 24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(12.0, 24.0), Sense::click());
     let painter = ui.painter();
     if active || resp.hovered() {
-        painter.rect_filled(rect, 3.0, Color32::from_rgb(243, 244, 246));
+        painter.rect_filled(rect, 4.0, Color32::from_rgb(243, 244, 246));
     }
     let ac = rect.center();
     let tri = vec![
@@ -570,7 +776,7 @@ fn draw_icon_button(
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let painter = ui.painter();
     if resp.hovered() {
-        painter.rect_filled(rect, 4.0, Color32::from_rgb(243, 244, 246));
+        painter.rect_filled(rect, 6.0, Color32::from_rgb(243, 244, 246));
     }
     paint_icon(painter, rect.center());
     resp.on_hover_text(tooltip)

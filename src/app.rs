@@ -1,11 +1,12 @@
 use crate::audio_dsp::mixer::AudioControlParams;
 use crate::capture::webcam::{list_webcams, WebcamDevice, WebcamFrame, WebcamRunner};
+use crate::platform::overlay::{AnnotationOverlay, CountdownOverlay};
 use crate::platform::win32::{
-    exclude_window_from_capture_by_title, get_primary_screen_size, minimize_window_by_title,
+    apply_rounded_window_region, exclude_window_from_capture_by_title, get_logical_screen_size,
+    get_system_dpi_scale, is_escape_key_down, minimize_window_by_title,
+    play_recording_start_chime,
 };
 use crate::recorder::RecordingSession;
-use crate::ui::annotation::{show_annotation_viewport, AnnotationState};
-use crate::ui::countdown::{show_countdown_viewport, CountdownAction};
 use crate::ui::toolbar::{
     render_toolbar, show_settings_popover, ActivePopover, ToolbarViewState,
 };
@@ -21,7 +22,8 @@ const COUNTDOWN_DURATION_SECS: f32 = 3.0;
 pub struct MiRecorderApp {
     session: Option<RecordingSession>,
     countdown_started_at: Option<Instant>,
-    pending_start_after_countdown: bool,
+    countdown_overlay: CountdownOverlay,
+    annotation_overlay: AnnotationOverlay,
 
     system_audio_on: bool,
     system_volume: f32,
@@ -33,6 +35,7 @@ pub struct MiRecorderApp {
     webcam_on: bool,
     annotation_on: bool,
     active_popover: Option<ActivePopover>,
+    popover_had_focus: bool,
 
     webcams: Vec<WebcamDevice>,
     selected_webcam: usize,
@@ -40,15 +43,15 @@ pub struct MiRecorderApp {
     webcam_rx: Option<Receiver<Result<WebcamFrame, String>>>,
     webcam_pip: WebcamPipState,
 
-    annotation_state: AnnotationState,
     capture_excluded_applied: bool,
+    rounded_region_applied: bool,
     screen_size: (f32, f32),
     last_status: Option<String>,
 }
 
 impl MiRecorderApp {
     pub fn new() -> Self {
-        let (sw, sh) = get_primary_screen_size();
+        let (sw, sh) = get_logical_screen_size();
         let webcams = list_webcams();
         let system_audio_on = true;
         let system_volume = 1.0_f32;
@@ -67,7 +70,8 @@ impl MiRecorderApp {
         Self {
             session: None,
             countdown_started_at: None,
-            pending_start_after_countdown: false,
+            countdown_overlay: CountdownOverlay::new(),
+            annotation_overlay: AnnotationOverlay::new(TOOLBAR_WINDOW_TITLE),
             system_audio_on,
             system_volume,
             mic_on,
@@ -77,14 +81,15 @@ impl MiRecorderApp {
             webcam_on: false,
             annotation_on: false,
             active_popover: None,
+            popover_had_focus: false,
             webcams,
             selected_webcam: 0,
             webcam_runner: None,
             webcam_rx: None,
             webcam_pip: WebcamPipState::default(),
-            annotation_state: AnnotationState::default(),
             capture_excluded_applied: false,
-            screen_size: (sw as f32, sh as f32),
+            rounded_region_applied: false,
+            screen_size: (sw, sh),
             last_status: None,
         }
     }
@@ -114,7 +119,7 @@ impl MiRecorderApp {
 
     fn stop_recording(&mut self) {
         self.countdown_started_at = None;
-        self.pending_start_after_countdown = false;
+        self.countdown_overlay.set_digit(None);
         if let Some(sess) = self.session.take() {
             match sess.stop_and_save() {
                 Ok(saved_path) => {
@@ -160,6 +165,7 @@ impl MiRecorderApp {
 impl Drop for MiRecorderApp {
     fn drop(&mut self) {
         self.stop_recording();
+        self.annotation_overlay.set_active(false);
         if let Some(mut runner) = self.webcam_runner.take() {
             runner.stop();
         }
@@ -167,19 +173,37 @@ impl Drop for MiRecorderApp {
 }
 
 impl eframe::App for MiRecorderApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Exclude toolbar window from screen capture so it never appears in recorded video
+        // Apply capture exclusion and true rounded pill region once HWND exists
         if !self.capture_excluded_applied {
             if exclude_window_from_capture_by_title(TOOLBAR_WINDOW_TITLE) {
                 self.capture_excluded_applied = true;
             }
         }
-
-        // Start recording on the clean frame right after the countdown viewport closes
-        if self.pending_start_after_countdown {
-            self.pending_start_after_countdown = false;
-            self.start_recording();
+        if !self.rounded_region_applied {
+            let scale = get_system_dpi_scale();
+            if apply_rounded_window_region(TOOLBAR_WINDOW_TITLE, (24.0 * scale) as i32) {
+                self.rounded_region_applied = true;
+            }
         }
+
+        // Handle ESC globally for annotation mode or countdown cancellation
+        if self.annotation_overlay.take_esc_pressed()
+            || (self.annotation_on && is_escape_key_down())
+        {
+            self.annotation_on = false;
+        }
+        if self.countdown_started_at.is_some() && is_escape_key_down() {
+            self.countdown_started_at = None;
+            self.countdown_overlay.set_digit(None);
+        }
+
+        // Keep Win32 transparent annotation overlay synced with Pen button
+        self.annotation_overlay.set_active(self.annotation_on);
 
         // Live-update audio volumes, mute flags, and Far-Field Boost
         self.sync_audio_params();
@@ -216,8 +240,9 @@ impl eframe::App for MiRecorderApp {
 
         let panel_frame = egui::Frame::none()
             .fill(Color32::WHITE)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(209, 213, 219)))
-            .inner_margin(egui::Margin::symmetric(6.0, 4.0));
+            .rounding(24.0)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225)))
+            .inner_margin(egui::Margin::symmetric(8.0, 4.0));
 
         let actions = egui::CentralPanel::default()
             .frame(panel_frame)
@@ -247,9 +272,14 @@ impl eframe::App for MiRecorderApp {
             })
             .inner;
 
+        if actions.popover_opened {
+            self.popover_had_focus = false;
+        }
+
         if actions.toggle_record_or_pause {
             if is_counting_down {
                 self.countdown_started_at = None;
+                self.countdown_overlay.set_digit(None);
             } else if !is_recording {
                 self.active_popover = None;
                 self.countdown_started_at = Some(Instant::now());
@@ -283,15 +313,20 @@ impl eframe::App for MiRecorderApp {
         let pop_res = show_settings_popover(
             ctx,
             &mut self.active_popover,
+            &mut self.popover_had_focus,
             toolbar_outer_rect,
             &mut self.system_audio_on,
             &mut self.system_volume,
             &mut self.mic_on,
             &mut self.mic_gain,
             &mut self.mic_far_field_boost,
+            &mut self.webcam_on,
             &self.webcams,
             &mut self.selected_webcam,
         );
+        if pop_res.toggle_webcam {
+            self.sync_webcam_state();
+        }
         if let Some(new_idx) = pop_res.switch_webcam {
             self.selected_webcam = new_idx;
             if self.webcam_on {
@@ -299,35 +334,23 @@ impl eframe::App for MiRecorderApp {
             }
         }
 
-        // 3 - 2 - 1 centered countdown viewport before recording starts
+        // Pure white 3 - 2 - 1 countdown at screen center + chime sound on start
         if let Some(started) = self.countdown_started_at {
             let elapsed = started.elapsed().as_secs_f32();
             if elapsed >= COUNTDOWN_DURATION_SECS {
                 self.countdown_started_at = None;
-                self.pending_start_after_countdown = true;
+                self.countdown_overlay.set_digit(None);
+                play_recording_start_chime();
+                self.start_recording();
             } else {
-                let remaining = COUNTDOWN_DURATION_SECS - elapsed;
-                let cd_act = show_countdown_viewport(
-                    ctx,
-                    remaining,
-                    self.screen_size.0,
-                    self.screen_size.1,
-                );
-                if matches!(cd_act, CountdownAction::Cancelled) {
-                    self.countdown_started_at = None;
-                }
+                let digit = (COUNTDOWN_DURATION_SECS - elapsed).ceil().clamp(1.0, 3.0) as u32;
+                self.countdown_overlay.set_digit(Some(digit));
             }
+        } else {
+            self.countdown_overlay.set_digit(None);
         }
 
-        // Screen annotation overlay & Webcam PiP (visible in recording)
-        show_annotation_viewport(
-            ctx,
-            &mut self.annotation_on,
-            &mut self.annotation_state,
-            self.screen_size.0,
-            self.screen_size.1,
-        );
-
+        // Webcam PiP (visible in recording)
         show_webcam_pip_viewport(
             ctx,
             &mut self.webcam_on,
@@ -336,12 +359,12 @@ impl eframe::App for MiRecorderApp {
             self.screen_size.1,
         );
 
-        if self.countdown_started_at.is_some() || self.pending_start_after_countdown {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if is_recording || self.webcam_on || self.active_popover.is_some() {
+        if self.countdown_started_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(25));
+        } else if is_recording || self.webcam_on || self.active_popover.is_some() || self.annotation_on {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
 }
