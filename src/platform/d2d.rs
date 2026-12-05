@@ -345,6 +345,25 @@ impl D2dLayeredSurface {
         }
     }
 
+    pub fn draw_ellipse(
+        &self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        stroke_width: f32,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        let el = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: rx,
+            radiusY: ry,
+        };
+        unsafe {
+            self.rt.DrawEllipse(&el, brush, stroke_width, None);
+        }
+    }
+
     pub fn draw_line(
         &self,
         x0: f32,

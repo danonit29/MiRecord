@@ -2,6 +2,7 @@ use crate::audio_dsp::mixer::{AudioControlParams, AudioMixer};
 use crate::capture::screen::ScreenCapturer;
 use crate::encoder::clock::MasterClock;
 use crate::encoder::mf_sink::MfMp4Sink;
+use crate::storage::config::{EncodingEngine, VideoCodec};
 use crate::storage::paths::generate_output_file_path;
 use crossbeam_channel::{bounded, select, Sender};
 use std::path::PathBuf;
@@ -10,7 +11,24 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const TARGET_FPS: u32 = 60;
+const DEFAULT_TARGET_FPS: u32 = 60;
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecordingOptions {
+    pub engine: EncodingEngine,
+    pub codec: VideoCodec,
+    pub fps: u32,
+}
+
+impl Default for RecordingOptions {
+    fn default() -> Self {
+        Self {
+            engine: EncodingEngine::Auto,
+            codec: VideoCodec::H264,
+            fps: DEFAULT_TARGET_FPS,
+        }
+    }
+}
 
 enum MediaPacket {
     Video { bgra: Vec<u8>, pts_100ns: i64 },
@@ -28,11 +46,20 @@ pub struct RecordingSession {
 }
 
 impl RecordingSession {
+    #[allow(dead_code)]
     pub fn start(audio_params: Arc<AudioControlParams>) -> Result<Self, String> {
+        Self::start_with_options(audio_params, RecordingOptions::default())
+    }
+
+    pub fn start_with_options(
+        audio_params: Arc<AudioControlParams>,
+        options: RecordingOptions,
+    ) -> Result<Self, String> {
         let output_path = generate_output_file_path()?;
         let capturer = ScreenCapturer::new()?;
         let width = capturer.width;
         let height = capturer.height;
+        let target_fps = options.fps.clamp(15, 120);
 
         let clock = Arc::new(MasterClock::new());
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -44,7 +71,14 @@ impl RecordingSession {
         // Luồng Encoder & Muxer (Media Foundation SinkWriter)
         let enc_path = output_path.clone();
         let encoder_handle = thread::spawn(move || -> Result<PathBuf, String> {
-            let mut sink = MfMp4Sink::new(enc_path, width, height, TARGET_FPS)?;
+            let mut sink = MfMp4Sink::new_with_options(
+                enc_path,
+                width,
+                height,
+                target_fps,
+                options.engine,
+                options.codec,
+            )?;
             let mut last_video_pts: i64 = -1;
             let mut last_audio_pts: i64 = -1;
 
@@ -88,7 +122,7 @@ impl RecordingSession {
         let clock_v = Arc::clone(&clock);
         let video_handle = thread::spawn(move || {
             let mut cap = capturer;
-            let frame_interval = Duration::from_micros(1_000_000 / TARGET_FPS as u64);
+            let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
 
             while !stop_v.load(Ordering::Acquire) {
                 let tick_start = Instant::now();

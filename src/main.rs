@@ -2,6 +2,7 @@
 
 mod audio_dsp;
 mod capture;
+mod drawing;
 mod encoder;
 mod platform;
 mod recorder;

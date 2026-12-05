@@ -1,5 +1,6 @@
 use crate::audio_dsp::mixer::AudioControlParams;
 use crate::capture::webcam::{list_webcams, WebcamDevice};
+use crate::encoder::probe::{probe_encoder_capabilities, EncoderCapabilities};
 use crate::platform::d2d::{
     color_rgb, color_rgba, snap_stroke_center, snap_to_pixel, D2dLayeredSurface,
 };
@@ -8,7 +9,13 @@ use crate::platform::win32::{
     get_dpi_scale_for_hwnd, get_primary_screen_size, is_escape_key_down,
     play_recording_start_chime, to_wide_null,
 };
-use crate::recorder::RecordingSession;
+use crate::recorder::{RecordingOptions, RecordingSession};
+use crate::storage::config::AppConfig;
+use crate::storage::paths::{open_output_folder, open_path_in_shell};
+use crate::ui::context_menu::{
+    context_menu_logical_size, render_context_menu, ContextMenuAction, ContextMenuData,
+    ContextMenuPage,
+};
 use crate::ui::popover_win32::{
     popover_logical_size, render_popover, ActivePopover, PopoverData, PopoverHit,
 };
@@ -16,7 +23,7 @@ use crate::ui::webcam_win32::WebcamPipWindow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -26,13 +33,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
-    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_MINIMIZE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE,
+    SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -558,6 +567,16 @@ struct AppState {
     popover_hits: Vec<(D2D_RECT_F, PopoverHit)>,
     popover_dragging_slider: Option<(f32, f32)>,
 
+    ctx_hwnd: HWND,
+    ctx_surface: Option<D2dLayeredSurface>,
+    ctx_open: bool,
+    ctx_page: ContextMenuPage,
+    ctx_hits: Vec<(D2D_RECT_F, ContextMenuAction)>,
+    ctx_hovered: Option<usize>,
+
+    config: AppConfig,
+    encoder_caps: EncoderCapabilities,
+
     session: Option<RecordingSession>,
     countdown_started_at: Option<Instant>,
     countdown_overlay: CountdownOverlay,
@@ -723,9 +742,196 @@ impl AppState {
         }
     }
 
+    fn close_context_menu(&mut self) {
+        if self.ctx_open {
+            self.ctx_open = false;
+            self.ctx_hovered = None;
+            unsafe {
+                let _ = ShowWindow(self.ctx_hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    fn open_context_menu(&mut self, screen_x: i32, screen_y: i32) {
+        self.close_popover();
+        self.ctx_open = true;
+        self.ctx_page = ContextMenuPage::Root;
+        self.ctx_hovered = None;
+        self.redraw_context_menu_at(Some((screen_x, screen_y)));
+        unsafe {
+            let _ = SetForegroundWindow(self.ctx_hwnd);
+        }
+    }
+
+    fn redraw_context_menu_at(&mut self, anchor_pos: Option<(i32, i32)>) {
+        let data = ContextMenuData {
+            page: self.ctx_page,
+            is_recording: self.session.is_some(),
+            is_paused: self.session.as_ref().is_some_and(|s| s.is_paused()),
+            always_on_top: self.config.always_on_top,
+            annotation_on: self.annotation_on,
+            recording_mode: self.config.recording_mode,
+            encoding_engine: self.config.encoding_engine,
+            video_codec: self.config.video_codec,
+            video_fps: self.config.video_fps,
+            caps: &self.encoder_caps,
+            recent_recordings: &self.config.recent_recordings,
+            hovered_idx: self.ctx_hovered,
+        };
+        let (lw, lh) = context_menu_logical_size(&data);
+        let scale = self.toolbar_surface.dpi_scale;
+        let need_new = self
+            .ctx_surface
+            .as_ref()
+            .is_none_or(|surf| {
+                (surf.dpi_scale - scale).abs() > 0.01
+                    || surf.width != (lw as f32 * scale).round() as i32
+                    || surf.height != (lh as f32 * scale).round() as i32
+            });
+        if need_new {
+            if let Ok(surf) = D2dLayeredSurface::new_scaled(lw as f32, lh as f32, scale) {
+                self.ctx_surface = Some(surf);
+            }
+        }
+        let Some(surf) = self.ctx_surface.as_ref() else {
+            return;
+        };
+        self.ctx_hits = render_context_menu(surf, &data);
+
+        unsafe {
+            let (sw, sh) = get_primary_screen_size();
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(self.ctx_hwnd, &mut rc);
+            let (mut x, mut y) = anchor_pos.unwrap_or((rc.left, rc.top));
+            if x + surf.width > sw as i32 {
+                x = (sw as i32 - surf.width - 8).max(0);
+            }
+            if y + surf.height > sh as i32 {
+                y = (y - surf.height).max(0);
+            }
+            let _ = SetWindowPos(
+                self.ctx_hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                surf.width,
+                surf.height,
+                SWP_NOACTIVATE,
+            );
+            surf.present(self.ctx_hwnd, x, y);
+            let _ = ShowWindow(self.ctx_hwnd, SW_SHOW);
+        }
+    }
+
+    fn handle_context_action(&mut self, action: ContextMenuAction) {
+        match action {
+            ContextMenuAction::StartRecording => {
+                self.close_context_menu();
+                if self.session.is_none() && self.countdown_started_at.is_none() {
+                    self.countdown_started_at = Some(Instant::now());
+                    self.redraw_toolbar();
+                }
+            }
+            ContextMenuAction::PauseOrResume => {
+                self.close_context_menu();
+                if let Some(sess) = &self.session {
+                    if sess.is_paused() {
+                        sess.resume();
+                    } else {
+                        sess.pause();
+                    }
+                    self.redraw_toolbar();
+                }
+            }
+            ContextMenuAction::StopRecording => {
+                self.close_context_menu();
+                self.stop_recording_now();
+            }
+            ContextMenuAction::OpenOutputFolder => {
+                self.close_context_menu();
+                open_output_folder();
+            }
+            ContextMenuAction::OpenRecent(idx) => {
+                if let Some(p) = self.config.recent_recordings.get(idx).cloned() {
+                    self.close_context_menu();
+                    open_path_in_shell(&p);
+                }
+            }
+            ContextMenuAction::Navigate(page) => {
+                self.ctx_page = page;
+                self.ctx_hovered = None;
+                self.redraw_context_menu_at(None);
+            }
+            ContextMenuAction::SetRecordingMode(mode) => {
+                self.config.recording_mode = mode;
+                self.config.save();
+                self.redraw_context_menu_at(None);
+            }
+            ContextMenuAction::SetEncodingEngine(engine) => {
+                self.config.encoding_engine = engine;
+                self.config.save();
+                self.redraw_context_menu_at(None);
+            }
+            ContextMenuAction::SetVideoCodec(codec) => {
+                self.config.video_codec = codec;
+                self.config.save();
+                self.redraw_context_menu_at(None);
+            }
+            ContextMenuAction::SetVideoFps(fps) => {
+                self.config.video_fps = fps;
+                self.config.save();
+                self.redraw_context_menu_at(None);
+            }
+            ContextMenuAction::ToggleDrawMode => {
+                self.annotation_on = !self.annotation_on;
+                self.annotation_overlay.set_active(self.annotation_on);
+                self.close_context_menu();
+                self.redraw_toolbar();
+            }
+            ContextMenuAction::ClearDrawings => {
+                self.annotation_overlay.clear_all();
+                self.close_context_menu();
+            }
+            ContextMenuAction::ToggleAlwaysOnTop => {
+                self.config.always_on_top = !self.config.always_on_top;
+                self.config.save();
+                unsafe {
+                    let insert_after = if self.config.always_on_top {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    };
+                    let _ = SetWindowPos(
+                        self.toolbar_hwnd,
+                        insert_after,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                self.redraw_context_menu_at(None);
+            }
+            ContextMenuAction::ExitApp => {
+                self.close_context_menu();
+                self.stop_recording_now();
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+        }
+    }
+
     fn start_recording_now(&mut self) {
         self.sync_audio();
-        if let Ok(sess) = RecordingSession::start(Arc::clone(&self.audio_params)) {
+        let opts = RecordingOptions {
+            engine: self.config.encoding_engine,
+            codec: self.config.video_codec,
+            fps: self.config.video_fps,
+        };
+        if let Ok(sess) = RecordingSession::start_with_options(Arc::clone(&self.audio_params), opts)
+        {
             self.session = Some(sess);
         }
         self.redraw_toolbar();
@@ -735,7 +941,9 @@ impl AppState {
         self.countdown_started_at = None;
         self.countdown_overlay.set_digit(None);
         if let Some(sess) = self.session.take() {
-            let _ = sess.stop_and_save();
+            if let Ok(path) = sess.stop_and_save() {
+                self.config.push_recent(path);
+            }
         }
         self.redraw_toolbar();
     }
@@ -909,6 +1117,17 @@ pub fn run_toolbar_app() -> Result<(), String> {
         };
         RegisterClassExW(&pop_wc);
 
+        let ctx_class = to_wide_null("MiRecorderCtxMenuD2DWnd");
+        let ctx_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(context_menu_wnd_proc),
+            hCursor: default_cursor,
+            lpszClassName: PCWSTR(ctx_class.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&ctx_wc);
+
         let (sw, sh) = get_primary_screen_size();
         let start_x = ((sw as i32 - TOOLBAR_WIN_W) / 2).max(0);
         let start_y = ((sh as i32 - TOOLBAR_WIN_H) / 2).max(0);
@@ -947,6 +1166,38 @@ pub fn run_toolbar_app() -> Result<(), String> {
         )
         .map_err(|e| format!("CreateWindowExW popover failed: {}", e))?;
 
+        let ctx_title = to_wide_null("mirecord Menu");
+        let ctx_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            PCWSTR(ctx_class.as_ptr()),
+            PCWSTR(ctx_title.as_ptr()),
+            WS_POPUP,
+            start_x,
+            start_y + TOOLBAR_WIN_H,
+            280,
+            320,
+            toolbar_hwnd,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW context menu failed: {}", e))?;
+        let _ = SetWindowDisplayAffinity(ctx_hwnd, WDA_EXCLUDEFROMCAPTURE);
+
+        let config = AppConfig::load();
+        if !config.always_on_top {
+            let _ = SetWindowPos(
+                toolbar_hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        let encoder_caps = probe_encoder_capabilities();
+
         let init_scale = get_dpi_scale_for_hwnd(toolbar_hwnd);
         let toolbar_surface =
             D2dLayeredSurface::new_scaled(TOOLBAR_WIN_W as f32, TOOLBAR_WIN_H as f32, init_scale)?;
@@ -973,6 +1224,14 @@ pub fn run_toolbar_app() -> Result<(), String> {
             popover_surface: None,
             popover_hits: Vec::new(),
             popover_dragging_slider: None,
+            ctx_hwnd,
+            ctx_surface: None,
+            ctx_open: false,
+            ctx_page: ContextMenuPage::Root,
+            ctx_hits: Vec::new(),
+            ctx_hovered: None,
+            config,
+            encoder_caps,
             session: None,
             countdown_started_at: None,
             countdown_overlay: CountdownOverlay::new(),
@@ -1184,6 +1443,17 @@ unsafe extern "system" fn toolbar_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            APP_PTR.with(|c| {
+                let ptr = c.get();
+                if !ptr.is_null() {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    (&mut *ptr).open_context_menu(pt.x, pt.y);
+                }
+            });
+            LRESULT(0)
+        }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -1357,6 +1627,105 @@ unsafe extern "system" fn popover_wnd_proc(
                     }
                 }
             });
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn context_menu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                APP_PTR.with(|c| {
+                    let ptr = c.get();
+                    if !ptr.is_null() {
+                        (&mut *ptr).close_context_menu();
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let mut is_hover = false;
+            APP_PTR.with(|c| {
+                let ptr = c.get();
+                if !ptr.is_null() {
+                    is_hover = (*ptr).ctx_hovered.is_some();
+                }
+            });
+            let cur_id = if is_hover { IDC_HAND } else { IDC_ARROW };
+            if let Ok(cur) = LoadCursorW(None, cur_id) {
+                SetCursor(cur);
+            }
+            LRESULT(1)
+        }
+        WM_MOUSEMOVE => {
+            APP_PTR.with(|c| {
+                let ptr = c.get();
+                if !ptr.is_null() {
+                    let app = &mut *ptr;
+                    let (x, y) = unpack_xy(lparam);
+                    let s = app
+                        .ctx_surface
+                        .as_ref()
+                        .map(|p| p.dpi_scale)
+                        .unwrap_or(app.toolbar_surface.dpi_scale);
+                    let lx = x as f32 / s;
+                    let ly = y as f32 / s;
+                    let new_hover = app
+                        .ctx_hits
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (rc, _))| rect_contains(*rc, lx, ly))
+                        .map(|(i, _)| i);
+                    if new_hover != app.ctx_hovered {
+                        app.ctx_hovered = new_hover;
+                        app.redraw_context_menu_at(None);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            APP_PTR.with(|c| {
+                let ptr = c.get();
+                if !ptr.is_null() {
+                    let app = &mut *ptr;
+                    let (x, y) = unpack_xy(lparam);
+                    let s = app
+                        .ctx_surface
+                        .as_ref()
+                        .map(|p| p.dpi_scale)
+                        .unwrap_or(app.toolbar_surface.dpi_scale);
+                    let lx = x as f32 / s;
+                    let ly = y as f32 / s;
+                    let clicked = app
+                        .ctx_hits
+                        .iter()
+                        .find(|(rc, _)| rect_contains(*rc, lx, ly))
+                        .map(|(_, act)| *act);
+                    if let Some(action) = clicked {
+                        app.handle_context_action(action);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                APP_PTR.with(|c| {
+                    let ptr = c.get();
+                    if !ptr.is_null() {
+                        (&mut *ptr).close_context_menu();
+                    }
+                });
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

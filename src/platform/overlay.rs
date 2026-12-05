@@ -1,94 +1,32 @@
+use crate::drawing::objects::{DrawColor, DrawTool};
+use crate::drawing::DrawingEngine;
 use crate::platform::d2d::{color_rgb, D2dLayeredSurface};
 use crate::platform::win32::{
     bring_window_topmost_by_title, get_primary_screen_size, get_system_dpi_scale, to_wide_null,
 };
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
 };
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    HBITMAP,
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_ESCAPE,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetWindowDisplayAffinity,
-    ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, IDC_CROSS, MSG,
-    SW_HIDE, SW_SHOWNA, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SETCURSOR, WM_USER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_CROSS, MSG, SW_HIDE,
+    SW_SHOWNA, WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SETCURSOR, WM_USER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APP_SYNC_STATE: u32 = WM_USER + 101;
 const WM_APP_CLOSE: u32 = WM_USER + 102;
-
-fn make_layered_dib(width: i32, height: i32) -> Option<(HBITMAP, *mut u32)> {
-    unsafe {
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height, // top-down
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hdc_screen = GetDC(None);
-        let hbmp = CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        ReleaseDC(None, hdc_screen);
-        if bits.is_null() {
-            let _ = DeleteObject(hbmp);
-            return None;
-        }
-        Some((hbmp, bits as *mut u32))
-    }
-}
-
-fn push_layered_bitmap(hwnd: HWND, hbmp: HBITMAP, x: i32, y: i32, w: i32, h: i32) {
-    unsafe {
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
-        let old_bmp = SelectObject(hdc_mem, hbmp);
-
-        let dst_pos = POINT { x, y };
-        let win_size = SIZE { cx: w, cy: h };
-        let src_pos = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            hdc_screen,
-            Some(&dst_pos),
-            Some(&win_size),
-            hdc_mem,
-            Some(&src_pos),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-
-        SelectObject(hdc_mem, old_bmp);
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(None, hdc_screen);
-    }
-}
 
 // ============================================================================
 // 1. PURE WHITE NUMBER COUNTDOWN OVERLAY (3 - 2 - 1) WITH ZERO BOX/FRAME
@@ -304,6 +242,7 @@ struct AnnotationShared {
     esc_pressed: AtomicBool,
     hwnd_raw: AtomicIsize,
     toolbar_title: String,
+    engine: Mutex<DrawingEngine>,
 }
 
 pub struct AnnotationOverlay {
@@ -318,6 +257,7 @@ impl AnnotationOverlay {
             esc_pressed: AtomicBool::new(false),
             hwnd_raw: AtomicIsize::new(0),
             toolbar_title: toolbar_title.to_string(),
+            engine: Mutex::new(DrawingEngine::new()),
         });
         let shared_clone = Arc::clone(&shared);
         let handle = thread::spawn(move || run_annotation_thread(shared_clone));
@@ -327,16 +267,59 @@ impl AnnotationOverlay {
         }
     }
 
+    fn post_sync(&self) {
+        let raw = self.shared.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(raw as *mut _), WM_APP_SYNC_STATE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub fn set_active(&self, active: bool) {
         let prev = self.shared.active.swap(active, Ordering::AcqRel);
         if prev != active {
-            let raw = self.shared.hwnd_raw.load(Ordering::Acquire);
-            if raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(HWND(raw as *mut _), WM_APP_SYNC_STATE, WPARAM(0), LPARAM(0));
-                }
-            }
+            self.post_sync();
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_tool(&self, tool: DrawTool) {
+        if let Ok(mut eng) = self.shared.engine.lock() {
+            eng.set_tool(tool);
+        }
+        self.post_sync();
+    }
+
+    #[allow(dead_code)]
+    pub fn set_color(&self, color: DrawColor) {
+        if let Ok(mut eng) = self.shared.engine.lock() {
+            eng.active_color = color;
+        }
+        self.post_sync();
+    }
+
+    #[allow(dead_code)]
+    pub fn undo(&self) {
+        if let Ok(mut eng) = self.shared.engine.lock() {
+            eng.undo();
+        }
+        self.post_sync();
+    }
+
+    #[allow(dead_code)]
+    pub fn redo(&self) {
+        if let Ok(mut eng) = self.shared.engine.lock() {
+            eng.redo();
+        }
+        self.post_sync();
+    }
+
+    pub fn clear_all(&self) {
+        if let Ok(mut eng) = self.shared.engine.lock() {
+            eng.clear_all();
+        }
+        self.post_sync();
     }
 
     pub fn take_esc_pressed(&self) -> bool {
@@ -360,67 +343,16 @@ impl Drop for AnnotationOverlay {
 
 struct AnnotationWndState {
     shared: Arc<AnnotationShared>,
-    width: i32,
-    height: i32,
-    hbmp: HBITMAP,
-    pixels: *mut u32,
+    surface: D2dLayeredSurface,
     drawing: bool,
-    last_pt: Option<(i32, i32)>,
 }
 
-const OVERLAY_HIT_BG: u32 = 0x0100_0000; // 1/255 alpha: visually invisible, captures mouse clicks
-
 impl AnnotationWndState {
-    fn clear_canvas(&mut self) {
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(self.pixels, (self.width * self.height) as usize)
-        };
-        slice.fill(OVERLAY_HIT_BG);
-    }
-
-    fn draw_brush_segment(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        let radius = 2.4_f32;
-        let bound = radius.ceil() as i32 + 1;
-
-        let min_x = (x0.min(x1) - bound).max(0);
-        let max_x = (x0.max(x1) + bound).min(self.width - 1);
-        let min_y = (y0.min(y1) - bound).max(0);
-        let max_y = (y0.max(y1) + bound).min(self.height - 1);
-
-        let dx = (x1 - x0) as f32;
-        let dy = (y1 - y0) as f32;
-        let len_sq = dx * dx + dy * dy;
-
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(self.pixels, (self.width * self.height) as usize)
-        };
-
-        for py in min_y..=max_y {
-            let row = py * self.width;
-            for px in min_x..=max_x {
-                let t = if len_sq < 0.0001 {
-                    0.0
-                } else {
-                    (((px - x0) as f32 * dx + (py - y0) as f32 * dy) / len_sq).clamp(0.0, 1.0)
-                };
-                let cx = x0 as f32 + t * dx;
-                let cy = y0 as f32 + t * dy;
-                let dist = ((px as f32 - cx).powi(2) + (py as f32 - cy).powi(2)).sqrt();
-
-                if dist <= radius + 0.8 {
-                    let cov = ((radius + 0.8 - dist) / 1.2).clamp(0.0, 1.0);
-                    let idx = (row + px) as usize;
-                    let prev_a = (slice[idx] >> 24) as f32 / 255.0;
-                    let new_a = prev_a.max(cov);
-                    let a_byte = (new_a * 255.0).round().clamp(1.0, 255.0) as u32;
-                    // Premultiplied red (#EF4444 = 239, 68, 68)
-                    let r = (239.0 * new_a).round() as u32;
-                    let g = (68.0 * new_a).round() as u32;
-                    let b = (68.0 * new_a).round() as u32;
-                    slice[idx] = (a_byte << 24) | (r << 16) | (g << 8) | b;
-                }
-            }
+    fn redraw(&self, hwnd: HWND, active: bool) {
+        if let Ok(eng) = self.shared.engine.lock() {
+            eng.render_to_surface(&self.surface, active);
         }
+        self.surface.present(hwnd, 0, 0);
     }
 }
 
@@ -441,23 +373,19 @@ fn run_annotation_thread(shared: Arc<AnnotationShared>) {
         RegisterClassExW(&wc);
 
         let (sw, sh) = get_primary_screen_size();
-        let width = sw as i32;
-        let height = sh as i32;
+        let dpi_scale = get_system_dpi_scale().max(1.0);
+        let logical_w = sw as f32 / dpi_scale;
+        let logical_h = sh as f32 / dpi_scale;
 
-        let Some((hbmp, pixels)) = make_layered_dib(width, height) else {
+        let Ok(surface) = D2dLayeredSurface::new_scaled(logical_w, logical_h, dpi_scale) else {
             return;
         };
 
         let mut state = Box::new(AnnotationWndState {
             shared: Arc::clone(&shared),
-            width,
-            height,
-            hbmp,
-            pixels,
+            surface,
             drawing: false,
-            last_pt: None,
         });
-        state.clear_canvas();
         let state_ptr = &mut *state as *mut AnnotationWndState;
 
         let title = to_wide_null("mirecord Annotation");
@@ -469,8 +397,8 @@ fn run_annotation_thread(shared: Arc<AnnotationShared>) {
             WS_POPUP,
             0,
             0,
-            width,
-            height,
+            sw as i32,
+            sh as i32,
             None,
             None,
             None,
@@ -479,7 +407,6 @@ fn run_annotation_thread(shared: Arc<AnnotationShared>) {
         .unwrap_or_default();
 
         if hwnd.0.is_null() {
-            let _ = DeleteObject(hbmp);
             return;
         }
 
@@ -496,7 +423,6 @@ fn run_annotation_thread(shared: Arc<AnnotationShared>) {
 
         ANNOTATION_STATE.with(|cell| cell.set(std::ptr::null_mut()));
         shared.hwnd_raw.store(0, Ordering::Release);
-        let _ = DeleteObject(hbmp);
     }
 }
 
@@ -518,15 +444,15 @@ unsafe extern "system" fn annotation_wnd_proc(
                 let ptr = cell.get();
                 if !ptr.is_null() {
                     let st = &mut *ptr;
-                    if st.shared.active.load(Ordering::Acquire) {
-                        push_layered_bitmap(hwnd, st.hbmp, 0, 0, st.width, st.height);
+                    let active = st.shared.active.load(Ordering::Acquire);
+                    if active {
+                        st.redraw(hwnd, true);
                         let _ = ShowWindow(hwnd, SW_SHOWNA);
                         // Keep floating toolbar above annotation layer so buttons remain clickable
                         bring_window_topmost_by_title(&st.shared.toolbar_title);
                     } else {
                         st.drawing = false;
-                        st.last_pt = None;
-                        st.clear_canvas();
+                        st.redraw(hwnd, false);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                 }
@@ -534,7 +460,18 @@ unsafe extern "system" fn annotation_wnd_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            if let Ok(cur) = LoadCursorW(None, IDC_CROSS) {
+            let mut is_select = false;
+            ANNOTATION_STATE.with(|cell| {
+                let ptr = cell.get();
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    if let Ok(eng) = st.shared.engine.lock() {
+                        is_select = eng.active_tool == DrawTool::Select;
+                    }
+                }
+            });
+            let cur_id = if is_select { IDC_ARROW } else { IDC_CROSS };
+            if let Ok(cur) = LoadCursorW(None, cur_id) {
                 SetCursor(cur);
             }
             LRESULT(1)
@@ -545,10 +482,13 @@ unsafe extern "system" fn annotation_wnd_proc(
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     let (x, y) = unpack_xy(lparam);
+                    let lx = x as f32 / st.surface.dpi_scale;
+                    let ly = y as f32 / st.surface.dpi_scale;
                     st.drawing = true;
-                    st.last_pt = Some((x, y));
-                    st.draw_brush_segment(x, y, x, y);
-                    push_layered_bitmap(hwnd, st.hbmp, 0, 0, st.width, st.height);
+                    if let Ok(mut eng) = st.shared.engine.lock() {
+                        eng.on_pointer_down(lx, ly);
+                    }
+                    st.redraw(hwnd, true);
                     SetCapture(hwnd);
                 }
             });
@@ -561,10 +501,12 @@ unsafe extern "system" fn annotation_wnd_proc(
                     let st = &mut *ptr;
                     if st.drawing {
                         let (x, y) = unpack_xy(lparam);
-                        let (px, py) = st.last_pt.unwrap_or((x, y));
-                        st.draw_brush_segment(px, py, x, y);
-                        st.last_pt = Some((x, y));
-                        push_layered_bitmap(hwnd, st.hbmp, 0, 0, st.width, st.height);
+                        let lx = x as f32 / st.surface.dpi_scale;
+                        let ly = y as f32 / st.surface.dpi_scale;
+                        if let Ok(mut eng) = st.shared.engine.lock() {
+                            eng.on_pointer_move(lx, ly);
+                        }
+                        st.redraw(hwnd, true);
                     }
                 }
             });
@@ -576,7 +518,10 @@ unsafe extern "system" fn annotation_wnd_proc(
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     st.drawing = false;
-                    st.last_pt = None;
+                    if let Ok(mut eng) = st.shared.engine.lock() {
+                        eng.on_pointer_up();
+                    }
+                    st.redraw(hwnd, true);
                     let _ = ReleaseCapture();
                 }
             });
@@ -587,27 +532,61 @@ unsafe extern "system" fn annotation_wnd_proc(
                 let ptr = cell.get();
                 if !ptr.is_null() {
                     let st = &mut *ptr;
-                    st.clear_canvas();
-                    push_layered_bitmap(hwnd, st.hbmp, 0, 0, st.width, st.height);
+                    if let Ok(mut eng) = st.shared.engine.lock() {
+                        eng.undo();
+                    }
+                    st.redraw(hwnd, true);
                 }
             });
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if wparam.0 as u16 == VK_ESCAPE.0 {
-                ANNOTATION_STATE.with(|cell| {
-                    let ptr = cell.get();
-                    if !ptr.is_null() {
-                        let st = &mut *ptr;
+            let vk = wparam.0 as u16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            ANNOTATION_STATE.with(|cell| {
+                let ptr = cell.get();
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    if vk == VK_ESCAPE.0 {
                         st.shared.active.store(false, Ordering::Release);
                         st.shared.esc_pressed.store(true, Ordering::Release);
                         st.drawing = false;
-                        st.last_pt = None;
-                        st.clear_canvas();
                         let _ = ShowWindow(hwnd, SW_HIDE);
+                    } else if ctrl && vk == b'Z' as u16 {
+                        if let Ok(mut eng) = st.shared.engine.lock() {
+                            eng.undo();
+                        }
+                        st.redraw(hwnd, true);
+                    } else if ctrl && vk == b'Y' as u16 {
+                        if let Ok(mut eng) = st.shared.engine.lock() {
+                            eng.redo();
+                        }
+                        st.redraw(hwnd, true);
+                    } else if vk == VK_DELETE.0 {
+                        if let Ok(mut eng) = st.shared.engine.lock() {
+                            eng.delete_selected();
+                        }
+                        st.redraw(hwnd, true);
+                    } else {
+                        let new_tool = match vk as u8 {
+                            b'1' => Some(DrawTool::Select),
+                            b'2' => Some(DrawTool::Pen),
+                            b'3' => Some(DrawTool::Highlighter),
+                            b'4' => Some(DrawTool::Arrow),
+                            b'5' => Some(DrawTool::Line),
+                            b'6' => Some(DrawTool::Rectangle),
+                            b'7' => Some(DrawTool::Ellipse),
+                            _ => None,
+                        };
+                        if let Some(t) = new_tool {
+                            if let Ok(mut eng) = st.shared.engine.lock() {
+                                eng.set_tool(t);
+                            }
+                            st.redraw(hwnd, true);
+                        }
                     }
-                });
-            }
+                }
+            });
             LRESULT(0)
         }
         WM_APP_CLOSE => {

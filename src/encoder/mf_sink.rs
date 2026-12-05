@@ -1,3 +1,4 @@
+use crate::storage::config::{EncodingEngine, VideoCodec};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
@@ -7,13 +8,13 @@ use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaType, IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM,
     MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFShutdown, MFStartup,
-    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
-    MFSTARTUP_NOSOCKET, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_RGB32,
+    MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -47,8 +48,53 @@ pub struct MfMp4Sink {
 }
 
 impl MfMp4Sink {
+    #[allow(dead_code)]
     pub fn new(final_path: PathBuf, width: u32, height: u32, fps: u32) -> Result<Self, String> {
-        // Đảm bảo kích thước chẵn cho bộ mã hóa H.264
+        Self::new_with_options(
+            final_path,
+            width,
+            height,
+            fps,
+            EncodingEngine::Auto,
+            VideoCodec::H264,
+        )
+    }
+
+    pub fn new_with_options(
+        final_path: PathBuf,
+        width: u32,
+        height: u32,
+        fps: u32,
+        engine: EncodingEngine,
+        codec: VideoCodec,
+    ) -> Result<Self, String> {
+        match Self::try_create(final_path.clone(), width, height, fps, engine, codec) {
+            Ok(sink) => Ok(sink),
+            Err(err) if engine == EncodingEngine::Auto => {
+                // Fallback an toàn về CPU Software H.264 nếu GPU/codec không khả dụng
+                Self::try_create(
+                    final_path,
+                    width,
+                    height,
+                    fps,
+                    EncodingEngine::Cpu,
+                    VideoCodec::H264,
+                )
+                .map_err(|fb_err| format!("{} (fallback failed: {})", err, fb_err))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn try_create(
+        final_path: PathBuf,
+        width: u32,
+        height: u32,
+        fps: u32,
+        engine: EncodingEngine,
+        codec: VideoCodec,
+    ) -> Result<Self, String> {
+        // Đảm bảo kích thước chẵn cho bộ mã hóa video
         let width = (width & !1).max(2);
         let height = (height & !1).max(2);
 
@@ -72,28 +118,36 @@ impl MfMp4Sink {
             MFCreateAttributes(&mut attrs, 2)
                 .map_err(|e| format!("MFCreateAttributes failed: {}", e))?;
             let attrs = attrs.ok_or_else(|| "Failed to create IMFAttributes".to_string())?;
-            let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            let hw_flag = if engine == EncodingEngine::Cpu { 0 } else { 1 };
+            let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hw_flag);
             let _ = attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
 
             let wide_tmp = to_wide_null(&tmp_path);
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_tmp.as_ptr()), None, &attrs)
                 .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {}", e))?;
 
-            // 1. Video Output (H.264 High Profile, scaled bitrate for 60 FPS crisp screen text & webcam)
+            // 1. Video Output (H.264 / HEVC / AV1)
             let fps_mult = (fps / 30).max(1);
             let target_bitrate = (width * height * 10 * fps_mult).clamp(24_000_000, 48_000_000);
+            let subtype = match codec {
+                VideoCodec::H264 => MFVideoFormat_H264,
+                VideoCodec::Hevc => MFVideoFormat_HEVC,
+                VideoCodec::Av1 => MFVideoFormat_AV1,
+            };
             let video_out: IMFMediaType = MFCreateMediaType()
                 .map_err(|e| format!("Create video_out MediaType failed: {}", e))?;
             video_out
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(|e| format!("Set video major type failed: {}", e))?;
             video_out
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-                .map_err(|e| format!("Set H264 subtype failed: {}", e))?;
+                .SetGUID(&MF_MT_SUBTYPE, &subtype)
+                .map_err(|e| format!("Set video codec subtype failed: {}", e))?;
             video_out
                 .SetUINT32(&MF_MT_AVG_BITRATE, target_bitrate)
                 .map_err(|e| format!("Set bitrate failed: {}", e))?;
-            let _ = video_out.SetUINT32(&MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
+            if codec == VideoCodec::H264 {
+                let _ = video_out.SetUINT32(&MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
+            }
             let _ = video_out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps * 2);
             video_out
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
