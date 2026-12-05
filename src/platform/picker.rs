@@ -10,11 +10,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
     GetMessageW, GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible,
-    LoadCursorW, PostQuitMessage, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_CROSS, MSG,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    LoadCursorW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, IDC_CROSS, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SW_HIDE,
+    SW_SHOW, SW_SHOWNA, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 #[derive(Clone, Copy)]
@@ -523,7 +523,6 @@ unsafe extern "system" fn picker_wnd_proc(
                             st.result_window = Some((wh, rc.left, rc.top, w, h));
                         }
                         st.done = true;
-                        PostQuitMessage(0);
                     }
                 }
             });
@@ -576,7 +575,6 @@ unsafe extern "system" fn picker_wnd_proc(
                         st.result_region = Some((x, y, w as u32, h as u32));
                     }
                     st.done = true;
-                    PostQuitMessage(0);
                 }
             });
             LRESULT(0)
@@ -586,7 +584,6 @@ unsafe extern "system" fn picker_wnd_proc(
                 let ptr = c.get();
                 if !ptr.is_null() {
                     (*ptr).done = true;
-                    PostQuitMessage(0);
                 }
             });
             LRESULT(0)
@@ -597,7 +594,6 @@ unsafe extern "system" fn picker_wnd_proc(
                     let ptr = c.get();
                     if !ptr.is_null() {
                         (*ptr).done = true;
-                        PostQuitMessage(0);
                     }
                 });
             }

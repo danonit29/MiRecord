@@ -1247,7 +1247,8 @@ pub fn run_toolbar_app() -> Result<(), String> {
         )
         .map_err(|e| format!("CreateWindowExW context menu failed: {}", e))?;
 
-        let config = AppConfig::load();
+        let mut config = AppConfig::load();
+        config.recording_mode = RecordingMode::FullScreen;
         if !config.always_on_top {
             let _ = SetWindowPos(
                 toolbar_hwnd,
