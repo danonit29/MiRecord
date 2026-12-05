@@ -54,6 +54,8 @@ fn main() {
                 mic_gain: 2.5,
                 mic_far_field_boost: true,
                 webcam_on: false,
+                camera_shape: crate::ui::webcam_win32::CameraShape::Rounded,
+                camera_mirror: true,
                 webcams: &[],
                 selected_webcam: 0,
             };

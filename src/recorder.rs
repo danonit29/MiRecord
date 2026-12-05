@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const TARGET_FPS: u32 = 30;
+const TARGET_FPS: u32 = 60;
 
 enum MediaPacket {
     Video { bgra: Vec<u8>, pts_100ns: i64 },

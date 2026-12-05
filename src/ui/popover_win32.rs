@@ -1,5 +1,6 @@
 use crate::capture::webcam::WebcamDevice;
 use crate::platform::d2d::{color_rgb, snap_to_pixel, D2dLayeredSurface};
+use crate::ui::webcam_win32::CameraShape;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -21,6 +22,8 @@ pub struct PopoverData<'a> {
     pub mic_gain: f32,
     pub mic_far_field_boost: bool,
     pub webcam_on: bool,
+    pub camera_shape: CameraShape,
+    pub camera_mirror: bool,
     pub webcams: &'a [WebcamDevice],
     pub selected_webcam: usize,
 }
@@ -31,7 +34,7 @@ pub fn popover_logical_size(kind: ActivePopover) -> (i32, i32) {
     let (cw, ch) = match kind {
         ActivePopover::SystemAudio => (284, 148),
         ActivePopover::Microphone => (312, 224),
-        ActivePopover::Webcam => (272, 168),
+        ActivePopover::Webcam => (288, 250),
     };
     (cw + (SHADOW_PAD as i32) * 2, ch + (SHADOW_PAD as i32) * 2)
 }
@@ -43,6 +46,8 @@ pub enum PopoverHit {
     Preset(f32),
     PresetMute,
     ToggleBoost,
+    CameraShapeBtn(CameraShape),
+    ToggleCameraMirror,
     WebcamRow(usize),
 }
 
@@ -336,21 +341,79 @@ pub fn render_popover(surface: &D2dLayeredSurface, data: &PopoverData<'_>) -> Ve
             surface.draw_text("Webcam", &title_fmt, header_rect, &ink_dark);
             draw_switch(surface, toggle_rect, data.webcam_on);
 
-            let list_y = y0 + 38.0;
+            // Shape selector chips: Rounded (default) / Circle / Rect
+            let shape_y = y0 + 36.0;
+            let gap = 6.0;
+            let chip_w = (x1 - x0 - gap * 2.0) / 3.0;
+            for (idx, (label, sh)) in [
+                ("Rounded", CameraShape::Rounded),
+                ("Circle", CameraShape::Circle),
+                ("Rect", CameraShape::Rectangle),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let cx0 = x0 + idx as f32 * (chip_w + gap);
+                let r = D2D_RECT_F {
+                    left: cx0,
+                    top: shape_y,
+                    right: cx0 + chip_w,
+                    bottom: shape_y + 28.0,
+                };
+                draw_chip(surface, r, label, data.camera_shape == *sh, &chip_fmt);
+                hits.push((r, PopoverHit::CameraShapeBtn(*sh)));
+            }
+
+            // Mirror camera toggle row
+            let mirror_y = shape_y + 38.0;
+            let mirror_card = D2D_RECT_F {
+                left: x0,
+                top: mirror_y,
+                right: x1,
+                bottom: mirror_y + 34.0,
+            };
+            if let (Ok(bg), Ok(bd)) = (
+                surface.brush(color_rgb(248, 250, 252)),
+                surface.brush(color_rgb(226, 232, 240)),
+            ) {
+                surface.fill_rounded_rect(mirror_card, 8.0, &bg);
+                surface.draw_rounded_rect(mirror_card, 8.0, 1.0, &bd);
+            }
+            surface.draw_text(
+                "Mirror camera (Horizontal)",
+                &body_fmt,
+                D2D_RECT_F {
+                    left: mirror_card.left + 10.0,
+                    top: mirror_card.top,
+                    right: mirror_card.right - 52.0,
+                    bottom: mirror_card.bottom,
+                },
+                &ink_dark,
+            );
+            let mirror_sw = D2D_RECT_F {
+                left: mirror_card.right - 48.0,
+                top: mirror_card.top + 6.0,
+                right: mirror_card.right - 8.0,
+                bottom: mirror_card.top + 28.0,
+            };
+            draw_switch(surface, mirror_sw, data.camera_mirror);
+            hits.push((mirror_card, PopoverHit::ToggleCameraMirror));
+
+            let list_y = mirror_y + 44.0;
             if data.webcams.is_empty() {
                 surface.draw_text(
                     "No webcam detected on this PC.",
                     &body_fmt,
                     D2D_RECT_F {
                         left: x0,
-                        top: list_y + 24.0,
+                        top: list_y + 12.0,
                         right: x1,
-                        bottom: list_y + 50.0,
+                        bottom: list_y + 38.0,
                     },
                     &ink_muted,
                 );
             } else {
-                for (i, cam) in data.webcams.iter().take(3).enumerate() {
+                for (i, cam) in data.webcams.iter().take(2).enumerate() {
                     let ry = list_y + i as f32 * 34.0;
                     let r = D2D_RECT_F {
                         left: x0,

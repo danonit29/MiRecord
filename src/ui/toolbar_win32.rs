@@ -14,7 +14,7 @@ use crate::ui::popover_win32::{
 };
 use crate::ui::webcam_win32::WebcamPipWindow;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -573,6 +573,7 @@ struct AppState {
     webcam_on: bool,
     annotation_on: bool,
     active_popover: Option<ActivePopover>,
+    last_closed_popover: Option<(ActivePopover, Instant)>,
     webcams: Vec<WebcamDevice>,
     selected_webcam: usize,
 
@@ -633,6 +634,12 @@ impl AppState {
             self.close_popover();
             return;
         }
+        // Prevent re-opening when WM_ACTIVATE closed this popover right as user clicked the arrow button
+        if let Some((prev_kind, closed_at)) = self.last_closed_popover.take() {
+            if prev_kind == kind && closed_at.elapsed() < Duration::from_millis(450) {
+                return;
+            }
+        }
         if kind == ActivePopover::Webcam {
             self.webcams = list_webcams();
         }
@@ -690,6 +697,8 @@ impl AppState {
             mic_gain: self.mic_gain,
             mic_far_field_boost: self.mic_far_field_boost,
             webcam_on: self.webcam_on,
+            camera_shape: self.webcam_pip.get_shape(),
+            camera_mirror: self.webcam_pip.is_mirror(),
             webcams: &self.webcams,
             selected_webcam: self.selected_webcam,
         };
@@ -703,8 +712,8 @@ impl AppState {
     }
 
     fn close_popover(&mut self) {
-        if self.active_popover.is_some() {
-            self.active_popover = None;
+        if let Some(prev) = self.active_popover.take() {
+            self.last_closed_popover = Some((prev, Instant::now()));
             self.popover_dragging_slider = None;
             unsafe {
                 let _ = ShowWindow(self.popover_hwnd, SW_HIDE);
@@ -977,6 +986,7 @@ pub fn run_toolbar_app() -> Result<(), String> {
             webcam_on: false,
             annotation_on: false,
             active_popover: None,
+            last_closed_popover: None,
             webcams: list_webcams(),
             selected_webcam: 0,
             hovered: None,
@@ -1295,6 +1305,15 @@ unsafe extern "system" fn popover_wnd_proc(
                             app.sync_audio();
                             app.redraw_popover();
                             app.redraw_toolbar();
+                        }
+                        PopoverHit::CameraShapeBtn(shape) => {
+                            app.webcam_pip.set_shape(shape);
+                            app.redraw_popover();
+                        }
+                        PopoverHit::ToggleCameraMirror => {
+                            let next = !app.webcam_pip.is_mirror();
+                            app.webcam_pip.set_mirror(next);
+                            app.redraw_popover();
                         }
                         PopoverHit::WebcamRow(idx) => {
                             app.selected_webcam = idx;
