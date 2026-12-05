@@ -1,6 +1,6 @@
 use crate::encoder::probe::EncoderCapabilities;
 use crate::platform::d2d::{color_rgb, color_rgba, snap_to_pixel, D2dLayeredSurface};
-use crate::storage::config::{EncodingEngine, RecordingMode, VideoCodec};
+use crate::storage::config::{EncodingEngine, QualityPreset, RecordingMode, VideoCodec};
 use std::path::PathBuf;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectWrite::{
@@ -34,6 +34,7 @@ pub enum ContextMenuAction {
     SetEncodingEngine(EncodingEngine),
     SetVideoCodec(VideoCodec),
     SetVideoFps(u32),
+    SetQualityPreset(QualityPreset),
     ToggleDrawMode,
     ClearDrawings,
     ToggleAlwaysOnTop,
@@ -50,6 +51,7 @@ pub struct ContextMenuData<'a> {
     pub encoding_engine: EncodingEngine,
     pub video_codec: VideoCodec,
     pub video_fps: u32,
+    pub quality_preset: QualityPreset,
     pub caps: &'a EncoderCapabilities,
     pub recent_recordings: &'a [PathBuf],
     pub hovered_idx: Option<usize>,
@@ -219,19 +221,19 @@ fn build_rows(data: &ContextMenuData<'_>) -> Vec<MenuRowKind> {
                 action: ContextMenuAction::SetRecordingMode(RecordingMode::FullScreen),
             },
             MenuRowKind::Action {
-                label: "Window (Coming soon)".to_string(),
-                right_hint: None,
+                label: "Window".to_string(),
+                right_hint: Some("Pick".to_string()),
                 checked: data.recording_mode == RecordingMode::Window,
-                disabled: true,
+                disabled: data.is_recording,
                 is_danger: false,
                 has_arrow: false,
                 action: ContextMenuAction::SetRecordingMode(RecordingMode::Window),
             },
             MenuRowKind::Action {
-                label: "Custom Region (Coming soon)".to_string(),
-                right_hint: None,
+                label: "Custom Region".to_string(),
+                right_hint: Some("Drag".to_string()),
                 checked: data.recording_mode == RecordingMode::Region,
-                disabled: true,
+                disabled: data.is_recording,
                 is_danger: false,
                 has_arrow: false,
                 action: ContextMenuAction::SetRecordingMode(RecordingMode::Region),
@@ -321,6 +323,35 @@ fn build_rows(data: &ContextMenuData<'_>) -> Vec<MenuRowKind> {
                     is_danger: false,
                     has_arrow: false,
                     action: ContextMenuAction::SetVideoCodec(VideoCodec::Av1),
+                },
+                MenuRowKind::Separator,
+                MenuRowKind::Header("Size & Quality (VBR)".to_string()),
+                MenuRowKind::Action {
+                    label: QualityPreset::Compact.label().to_string(),
+                    right_hint: None,
+                    checked: data.quality_preset == QualityPreset::Compact,
+                    disabled: data.is_recording,
+                    is_danger: false,
+                    has_arrow: false,
+                    action: ContextMenuAction::SetQualityPreset(QualityPreset::Compact),
+                },
+                MenuRowKind::Action {
+                    label: QualityPreset::Balanced.label().to_string(),
+                    right_hint: None,
+                    checked: data.quality_preset == QualityPreset::Balanced,
+                    disabled: data.is_recording,
+                    is_danger: false,
+                    has_arrow: false,
+                    action: ContextMenuAction::SetQualityPreset(QualityPreset::Balanced),
+                },
+                MenuRowKind::Action {
+                    label: QualityPreset::Ultra.label().to_string(),
+                    right_hint: None,
+                    checked: data.quality_preset == QualityPreset::Ultra,
+                    disabled: data.is_recording,
+                    is_danger: false,
+                    has_arrow: false,
+                    action: ContextMenuAction::SetQualityPreset(QualityPreset::Ultra),
                 },
                 MenuRowKind::Separator,
                 MenuRowKind::Header("Frame Rate".to_string()),
@@ -424,9 +455,7 @@ fn build_rows(data: &ContextMenuData<'_>) -> Vec<MenuRowKind> {
                 action: ContextMenuAction::Navigate(ContextMenuPage::Root),
             },
             MenuRowKind::Separator,
-            MenuRowKind::Header("MiRecord v0.1.0".to_string()),
-            MenuRowKind::Header("Pure Rust Screen Recorder".to_string()),
-            MenuRowKind::Header("Direct2D + Media Foundation".to_string()),
+            MenuRowKind::Header("MiRecord v1.0".to_string()),
         ],
     }
 }

@@ -2,7 +2,7 @@ use crate::audio_dsp::mixer::{AudioControlParams, AudioMixer};
 use crate::capture::screen::ScreenCapturer;
 use crate::encoder::clock::MasterClock;
 use crate::encoder::mf_sink::MfMp4Sink;
-use crate::storage::config::{EncodingEngine, VideoCodec};
+use crate::storage::config::{EncodingEngine, QualityPreset, VideoCodec};
 use crate::storage::paths::generate_output_file_path;
 use crossbeam_channel::{bounded, select, Sender};
 use std::path::PathBuf;
@@ -10,14 +10,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 const DEFAULT_TARGET_FPS: u32 = 60;
+
+#[derive(Clone, Copy, Debug)]
+pub enum CaptureTarget {
+    FullScreen,
+    Region {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    Window {
+        hwnd_raw: isize,
+        width: u32,
+        height: u32,
+    },
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct RecordingOptions {
     pub engine: EncodingEngine,
     pub codec: VideoCodec,
     pub fps: u32,
+    pub quality: QualityPreset,
+    pub target: CaptureTarget,
 }
 
 impl Default for RecordingOptions {
@@ -26,6 +46,8 @@ impl Default for RecordingOptions {
             engine: EncodingEngine::Auto,
             codec: VideoCodec::H264,
             fps: DEFAULT_TARGET_FPS,
+            quality: QualityPreset::Balanced,
+            target: CaptureTarget::FullScreen,
         }
     }
 }
@@ -57,8 +79,15 @@ impl RecordingSession {
     ) -> Result<Self, String> {
         let output_path = generate_output_file_path()?;
         let capturer = ScreenCapturer::new()?;
-        let width = capturer.width;
-        let height = capturer.height;
+        let full_w = capturer.width;
+        let full_h = capturer.height;
+        let (out_w, out_h) = match options.target {
+            CaptureTarget::FullScreen => (full_w, full_h),
+            CaptureTarget::Region { width, height, .. }
+            | CaptureTarget::Window { width, height, .. } => {
+                ((width & !1).max(64), (height & !1).max(64))
+            }
+        };
         let target_fps = options.fps.clamp(15, 120);
 
         let clock = Arc::new(MasterClock::new());
@@ -73,11 +102,12 @@ impl RecordingSession {
         let encoder_handle = thread::spawn(move || -> Result<PathBuf, String> {
             let mut sink = MfMp4Sink::new_with_options(
                 enc_path,
-                width,
-                height,
+                out_w,
+                out_h,
                 target_fps,
                 options.engine,
                 options.codec,
+                options.quality,
             )?;
             let mut last_video_pts: i64 = -1;
             let mut last_audio_pts: i64 = -1;
@@ -117,9 +147,10 @@ impl RecordingSession {
             sink.finalize()
         });
 
-        // Luồng Screen Capture (30 FPS đều đặn)
+        // Luồng Screen Capture
         let stop_v = Arc::clone(&stop_flag);
         let clock_v = Arc::clone(&clock);
+        let target = options.target;
         let video_handle = thread::spawn(move || {
             let mut cap = capturer;
             let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
@@ -127,7 +158,21 @@ impl RecordingSession {
             while !stop_v.load(Ordering::Acquire) {
                 let tick_start = Instant::now();
                 if let Some(pts) = clock_v.pts_100ns() {
-                    if let Ok(bgra) = cap.capture_frame() {
+                    if let Ok(full_bgra) = cap.capture_frame() {
+                        let bgra = match target {
+                            CaptureTarget::FullScreen => full_bgra,
+                            CaptureTarget::Region { x, y, .. } => {
+                                crop_bgra(&full_bgra, cap.width, cap.height, x, y, out_w, out_h)
+                            }
+                            CaptureTarget::Window { hwnd_raw, .. } => {
+                                let mut rc = RECT::default();
+                                let ok = unsafe {
+                                    GetWindowRect(HWND(hwnd_raw as *mut _), &mut rc).is_ok()
+                                };
+                                let (wx, wy) = if ok { (rc.left, rc.top) } else { (0, 0) };
+                                crop_bgra(&full_bgra, cap.width, cap.height, wx, wy, out_w, out_h)
+                            }
+                        };
                         // Bounded channel: nếu encoder chậm thì drop frame thay vì làm phình RAM
                         let _ = tx_video.try_send(MediaPacket::Video {
                             bgra,
@@ -216,4 +261,39 @@ impl RecordingSession {
             Err("Encoder thread handle missing".to_string())
         }
     }
+}
+
+fn crop_bgra(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rx: i32,
+    ry: i32,
+    out_w: u32,
+    out_h: u32,
+) -> Vec<u8> {
+    let mut dst = vec![0u8; (out_w * out_h * 4) as usize];
+    let src_stride = (src_w * 4) as usize;
+    let dst_stride = (out_w * 4) as usize;
+
+    for row in 0..out_h as i32 {
+        let sy = ry + row;
+        if sy < 0 || sy >= src_h as i32 {
+            continue;
+        }
+        let sx_start = rx.max(0);
+        let sx_end = (rx + out_w as i32).min(src_w as i32);
+        if sx_end <= sx_start {
+            continue;
+        }
+        let copy_px = (sx_end - sx_start) as usize;
+        let dst_x_off = (sx_start - rx) as usize;
+        let src_off = (sy as usize) * src_stride + (sx_start as usize) * 4;
+        let dst_off = (row as usize) * dst_stride + dst_x_off * 4;
+        let len = copy_px * 4;
+        if src_off + len <= src.len() && dst_off + len <= dst.len() {
+            dst[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
+        }
+    }
+    dst
 }

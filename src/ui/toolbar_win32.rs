@@ -5,12 +5,13 @@ use crate::platform::d2d::{
     color_rgb, color_rgba, snap_stroke_center, snap_to_pixel, D2dLayeredSurface,
 };
 use crate::platform::overlay::{AnnotationOverlay, CountdownOverlay};
+use crate::platform::picker::{pick_screen_region, pick_target_window};
 use crate::platform::win32::{
     get_dpi_scale_for_hwnd, get_primary_screen_size, is_escape_key_down,
     play_recording_start_chime, to_wide_null,
 };
-use crate::recorder::{RecordingOptions, RecordingSession};
-use crate::storage::config::AppConfig;
+use crate::recorder::{CaptureTarget, RecordingOptions, RecordingSession};
+use crate::storage::config::{AppConfig, RecordingMode};
 use crate::storage::paths::{open_output_folder, open_path_in_shell};
 use crate::ui::context_menu::{
     context_menu_logical_size, render_context_menu, ContextMenuAction, ContextMenuData,
@@ -576,6 +577,7 @@ struct AppState {
 
     config: AppConfig,
     encoder_caps: EncoderCapabilities,
+    capture_target: CaptureTarget,
 
     session: Option<RecordingSession>,
     countdown_started_at: Option<Instant>,
@@ -677,6 +679,7 @@ impl AppState {
         self.popover_surface = Some(pop_surf);
 
         unsafe {
+            let (sw, sh) = get_primary_screen_size();
             let mut trc = RECT::default();
             let _ = GetWindowRect(self.toolbar_hwnd, &mut trc);
             let x_off_dip = match kind {
@@ -684,8 +687,14 @@ impl AppState {
                 ActivePopover::Microphone => 145.0,
                 ActivePopover::Webcam => 185.0,
             };
-            let px = (trc.left + (x_off_dip * scale).round() as i32).max(8);
-            let py = trc.bottom - 2;
+            let mut px = (trc.left + (x_off_dip * scale).round() as i32).max(8);
+            if px + pw > sw as i32 - 8 {
+                px = (sw as i32 - pw - 8).max(8);
+            }
+            let mut py = trc.bottom - 2;
+            if py + ph > sh as i32 - 8 {
+                py = (trc.top - ph + 2).max(8);
+            }
             let _ = SetWindowPos(
                 self.popover_hwnd,
                 HWND_TOPMOST,
@@ -697,6 +706,7 @@ impl AppState {
             );
             self.redraw_popover();
             let _ = ShowWindow(self.popover_hwnd, SW_SHOW);
+            let _ = SetWindowDisplayAffinity(self.popover_hwnd, WDA_EXCLUDEFROMCAPTURE);
             let _ = SetForegroundWindow(self.popover_hwnd);
         }
         self.redraw_toolbar();
@@ -774,6 +784,7 @@ impl AppState {
             encoding_engine: self.config.encoding_engine,
             video_codec: self.config.video_codec,
             video_fps: self.config.video_fps,
+            quality_preset: self.config.quality_preset,
             caps: &self.encoder_caps,
             recent_recordings: &self.config.recent_recordings,
             hovered_idx: self.ctx_hovered,
@@ -820,6 +831,7 @@ impl AppState {
             );
             surf.present(self.ctx_hwnd, x, y);
             let _ = ShowWindow(self.ctx_hwnd, SW_SHOW);
+            let _ = SetWindowDisplayAffinity(self.ctx_hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
     }
 
@@ -863,9 +875,41 @@ impl AppState {
                 self.redraw_context_menu_at(None);
             }
             ContextMenuAction::SetRecordingMode(mode) => {
-                self.config.recording_mode = mode;
-                self.config.save();
-                self.redraw_context_menu_at(None);
+                match mode {
+                    RecordingMode::FullScreen => {
+                        self.config.recording_mode = RecordingMode::FullScreen;
+                        self.capture_target = CaptureTarget::FullScreen;
+                        self.config.save();
+                        self.redraw_context_menu_at(None);
+                    }
+                    RecordingMode::Region => {
+                        self.close_context_menu();
+                        if let Some((x, y, width, height)) = pick_screen_region() {
+                            self.config.recording_mode = RecordingMode::Region;
+                            self.capture_target = CaptureTarget::Region {
+                                x,
+                                y,
+                                width,
+                                height,
+                            };
+                            self.config.save();
+                        }
+                    }
+                    RecordingMode::Window => {
+                        self.close_context_menu();
+                        if let Some((hwnd_raw, _, _, width, height)) =
+                            pick_target_window(self.toolbar_hwnd)
+                        {
+                            self.config.recording_mode = RecordingMode::Window;
+                            self.capture_target = CaptureTarget::Window {
+                                hwnd_raw,
+                                width,
+                                height,
+                            };
+                            self.config.save();
+                        }
+                    }
+                }
             }
             ContextMenuAction::SetEncodingEngine(engine) => {
                 self.config.encoding_engine = engine;
@@ -879,6 +923,11 @@ impl AppState {
             }
             ContextMenuAction::SetVideoFps(fps) => {
                 self.config.video_fps = fps;
+                self.config.save();
+                self.redraw_context_menu_at(None);
+            }
+            ContextMenuAction::SetQualityPreset(preset) => {
+                self.config.quality_preset = preset;
                 self.config.save();
                 self.redraw_context_menu_at(None);
             }
@@ -929,6 +978,8 @@ impl AppState {
             engine: self.config.encoding_engine,
             codec: self.config.video_codec,
             fps: self.config.video_fps,
+            quality: self.config.quality_preset,
+            target: self.capture_target,
         };
         if let Ok(sess) = RecordingSession::start_with_options(Arc::clone(&self.audio_params), opts)
         {
@@ -1232,6 +1283,7 @@ pub fn run_toolbar_app() -> Result<(), String> {
             ctx_hovered: None,
             config,
             encoder_caps,
+            capture_target: CaptureTarget::FullScreen,
             session: None,
             countdown_started_at: None,
             countdown_overlay: CountdownOverlay::new(),

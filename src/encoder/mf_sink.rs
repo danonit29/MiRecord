@@ -1,20 +1,22 @@
-use crate::storage::config::{EncodingEngine, VideoCodec};
+use crate::storage::config::{EncodingEngine, QualityPreset, VideoCodec};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use windows::core::PCWSTR;
+use windows::core::{GUID, Interface, PCWSTR, VARIANT};
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFMediaType, IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFShutdown, MFStartup,
-    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_RGB32,
-    MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING,
-    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
+    eAVEncCommonRateControlMode_Quality, ICodecAPI, IMFAttributes, IMFMediaType, IMFSinkWriter,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio,
+    MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_AV1, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode, MFSTARTUP_NOSOCKET,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
+    MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -57,6 +59,7 @@ impl MfMp4Sink {
             fps,
             EncodingEngine::Auto,
             VideoCodec::H264,
+            QualityPreset::Balanced,
         )
     }
 
@@ -67,8 +70,17 @@ impl MfMp4Sink {
         fps: u32,
         engine: EncodingEngine,
         codec: VideoCodec,
+        quality: QualityPreset,
     ) -> Result<Self, String> {
-        match Self::try_create(final_path.clone(), width, height, fps, engine, codec) {
+        match Self::try_create(
+            final_path.clone(),
+            width,
+            height,
+            fps,
+            engine,
+            codec,
+            quality,
+        ) {
             Ok(sink) => Ok(sink),
             Err(err) if engine == EncodingEngine::Auto => {
                 // Fallback an toàn về CPU Software H.264 nếu GPU/codec không khả dụng
@@ -79,6 +91,7 @@ impl MfMp4Sink {
                     fps,
                     EncodingEngine::Cpu,
                     VideoCodec::H264,
+                    quality,
                 )
                 .map_err(|fb_err| format!("{} (fallback failed: {})", err, fb_err))
             }
@@ -93,6 +106,7 @@ impl MfMp4Sink {
         fps: u32,
         engine: EncodingEngine,
         codec: VideoCodec,
+        quality: QualityPreset,
     ) -> Result<Self, String> {
         // Đảm bảo kích thước chẵn cho bộ mã hóa video
         let width = (width & !1).max(2);
@@ -126,9 +140,13 @@ impl MfMp4Sink {
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_tmp.as_ptr()), None, &attrs)
                 .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {}", e))?;
 
-            // 1. Video Output (H.264 / HEVC / AV1)
+            // 1. Video Output (H.264 / HEVC / AV1 với mức bitrate tối ưu theo QualityPreset)
             let fps_mult = (fps / 30).max(1);
-            let target_bitrate = (width * height * 10 * fps_mult).clamp(24_000_000, 48_000_000);
+            let target_bitrate = match quality {
+                QualityPreset::Compact => (width * height * 2 * fps_mult).clamp(2_500_000, 6_000_000),
+                QualityPreset::Balanced => (width * height * 4 * fps_mult).clamp(5_000_000, 14_000_000),
+                QualityPreset::Ultra => (width * height * 10 * fps_mult).clamp(20_000_000, 44_000_000),
+            };
             let subtype = match codec {
                 VideoCodec::H264 => MFVideoFormat_H264,
                 VideoCodec::Hevc => MFVideoFormat_HEVC,
@@ -148,7 +166,7 @@ impl MfMp4Sink {
             if codec == VideoCodec::H264 {
                 let _ = video_out.SetUINT32(&MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
             }
-            let _ = video_out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps * 2);
+            let _ = video_out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps * 4);
             video_out
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 .map_err(|e| format!("Set interlace failed: {}", e))?;
@@ -194,6 +212,25 @@ impl MfMp4Sink {
             writer
                 .SetInputMediaType(video_stream_index, &video_in, None)
                 .map_err(|e| format!("SetInputMediaType video failed: {}", e))?;
+
+            // Kích hoạt Quality-Based VBR để giảm mạnh dung lượng khi quay màn hình tĩnh
+            let mut raw_api: *mut std::ffi::c_void = std::ptr::null_mut();
+            if writer
+                .GetServiceForStream(
+                    video_stream_index,
+                    &GUID::zeroed(),
+                    &ICodecAPI::IID,
+                    &mut raw_api,
+                )
+                .is_ok()
+                && !raw_api.is_null()
+            {
+                let codec_api = ICodecAPI::from_raw(raw_api);
+                let rc_mode = VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32);
+                let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_mode);
+                let q_val = VARIANT::from(quality.vbr_quality());
+                let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &q_val);
+            }
 
             // 3. Audio Output (AAC 48kHz Stereo 128kbps)
             let audio_out: IMFMediaType = MFCreateMediaType()
