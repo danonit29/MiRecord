@@ -1,11 +1,11 @@
 [package]
-name = "mi_recorder"
+name = "mirecord"
 version = "0.1.0"
 edition = "2021"
-description = "MiRecorder - Pure Rust lightweight screen recorder for Windows"
+description = "mirecord - Pure Rust lightweight screen recorder for Windows"
 
 [[bin]]
-name = "MiRecorder"
+name = "mirecord"
 path = "src/main.rs"
 
 [dependencies]

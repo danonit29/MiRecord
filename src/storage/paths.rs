@@ -14,7 +14,7 @@ pub fn get_output_dir() -> Result<PathBuf, String> {
         }
     });
 
-    let target_dir = base_videos.join("MiRecorder");
+    let target_dir = base_videos.join("mirecord");
     fs::create_dir_all(&target_dir)
         .map_err(|e| format!("Failed to create output folder {:?}: {}", target_dir, e))?;
     Ok(target_dir)
@@ -24,7 +24,7 @@ pub fn get_output_dir() -> Result<PathBuf, String> {
 pub fn generate_output_file_path() -> Result<PathBuf, String> {
     let dir = get_output_dir()?;
     let timestamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
-    let filename = format!("MiRecorder_{}.mp4", timestamp);
+    let filename = format!("mirecord_{}.mp4", timestamp);
     Ok(dir.join(filename))
 }
 

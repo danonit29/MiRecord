@@ -285,7 +285,7 @@ fn run_pip_thread(
         });
         let st_ptr = &mut *st as *mut PipState;
 
-        let title = to_wide_null("MiRecorder Webcam");
+        let title = to_wide_null("mirecord Webcam");
         // Do NOT set WDA_EXCLUDEFROMCAPTURE so webcam appears in recorded video
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,

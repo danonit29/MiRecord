@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
 
-pub const TOOLBAR_WINDOW_TITLE: &str = "MiRecorder";
+pub const TOOLBAR_WINDOW_TITLE: &str = "mirecord";
 const COUNTDOWN_DURATION_SECS: f32 = 3.0;
 const TIMER_TICK_ID: usize = 1;
 
@@ -930,7 +930,7 @@ pub fn run_toolbar_app() -> Result<(), String> {
         )
         .map_err(|e| format!("CreateWindowExW toolbar failed: {}", e))?;
 
-        let pop_title = to_wide_null("MiRecorder Settings");
+        let pop_title = to_wide_null("mirecord Settings");
         let popover_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             PCWSTR(pop_class.as_ptr()),

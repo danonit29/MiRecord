@@ -186,7 +186,7 @@ fn run_countdown_thread(shared: Arc<CountdownShared>) {
         });
         let state_ptr = &mut *state as *mut CountdownWndState;
 
-        let title = to_wide_null("MiRecorder Countdown");
+        let title = to_wide_null("mirecord Countdown");
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
             PCWSTR(class_name.as_ptr()),
@@ -460,7 +460,7 @@ fn run_annotation_thread(shared: Arc<AnnotationShared>) {
         state.clear_canvas();
         let state_ptr = &mut *state as *mut AnnotationWndState;
 
-        let title = to_wide_null("MiRecorder Annotation");
+        let title = to_wide_null("mirecord Annotation");
         // NOTE: Do NOT set WDA_EXCLUDEFROMCAPTURE so drawings are captured naturally in the video
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,

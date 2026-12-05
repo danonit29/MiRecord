@@ -57,7 +57,7 @@ impl MfMp4Sink {
             final_path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("MiRecorder")
+                .unwrap_or("mirecord")
         );
         let tmp_path = final_path.with_file_name(tmp_name);
 
