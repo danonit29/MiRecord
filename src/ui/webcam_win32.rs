@@ -12,10 +12,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCAPTION, MSG, SW_HIDE, SW_SHOWNA, WM_DESTROY,
-    WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, WM_PAINT, WM_TIMER, WM_USER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCAPTION, IDC_ARROW, MSG,
+    SW_HIDE, SW_SHOWNA, WM_DESTROY, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, WM_PAINT, WM_TIMER, WM_USER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_CAM_CLOSE: u32 = WM_USER + 201;
@@ -136,6 +136,7 @@ fn run_pip_thread(
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(pip_wnd_proc),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };

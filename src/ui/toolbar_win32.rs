@@ -24,12 +24,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
-    KillTimer, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    HTCAPTION, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SW_HIDE, SW_MINIMIZE, SW_SHOW,
-    WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
+    SWP_NOACTIVATE, SW_HIDE, SW_MINIMIZE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_CLOSE,
+    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -862,11 +863,14 @@ fn unpack_xy(lparam: LPARAM) -> (i32, i32) {
 
 pub fn run_toolbar_app() -> Result<(), String> {
     unsafe {
+        let default_cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+
         let tb_class = to_wide_null("MiRecorderToolbarD2DWnd");
         let tb_wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(toolbar_wnd_proc),
+            hCursor: default_cursor,
             lpszClassName: PCWSTR(tb_class.as_ptr()),
             ..Default::default()
         };
@@ -877,6 +881,7 @@ pub fn run_toolbar_app() -> Result<(), String> {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(popover_wnd_proc),
+            hCursor: default_cursor,
             lpszClassName: PCWSTR(pop_class.as_ptr()),
             ..Default::default()
         };
@@ -985,6 +990,20 @@ unsafe extern "system" fn toolbar_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_SETCURSOR => {
+            let mut is_hover_btn = false;
+            APP_PTR.with(|c| {
+                let ptr = c.get();
+                if !ptr.is_null() {
+                    is_hover_btn = (*ptr).hovered.is_some();
+                }
+            });
+            let cursor_id = if is_hover_btn { IDC_HAND } else { IDC_ARROW };
+            if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                SetCursor(cur);
+            }
+            LRESULT(1)
+        }
         WM_MOUSEMOVE => {
             APP_PTR.with(|c| {
                 let ptr = c.get();
@@ -1111,6 +1130,12 @@ unsafe extern "system" fn popover_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_SETCURSOR => {
+            if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(cur);
+            }
+            LRESULT(1)
+        }
         WM_ACTIVATE => {
             // Auto-close popover when user clicks outside
             if (wparam.0 & 0xFFFF) == 0 {
