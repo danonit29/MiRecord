@@ -94,46 +94,41 @@ impl RecordingMode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QualityPreset {
-    Auto,
     Compact,
-    Balanced,
-    Ultra,
+    Auto,
+    High,
 }
 
 impl QualityPreset {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Auto => "auto",
             Self::Compact => "compact",
-            Self::Balanced => "balanced",
-            Self::Ultra => "ultra",
+            Self::Auto => "auto",
+            Self::High => "high",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "compact" => Self::Compact,
-            "balanced" => Self::Balanced,
-            "ultra" => Self::Ultra,
+            "high" | "ultra" => Self::High,
             _ => Self::Auto,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Compact => "Compact (Small File)",
             Self::Auto => "Auto (Adaptive)",
-            Self::Compact => "Compact (Light file)",
-            Self::Balanced => "Balanced",
-            Self::Ultra => "Ultra (High bitrate)",
+            Self::High => "High (Ultra Crisp)",
         }
     }
 
     pub fn vbr_quality(self) -> u32 {
         match self {
-            Self::Auto => 76,
             Self::Compact => 65,
-            Self::Balanced => 78,
-            Self::Ultra => 90,
+            Self::Auto => 76,
+            Self::High => 90,
         }
     }
 }

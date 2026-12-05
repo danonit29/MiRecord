@@ -9,12 +9,12 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
-    GetMessageW, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW,
-    PostQuitMessage, RegisterClassExW, SetCursor, SetWindowDisplayAffinity, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, IDC_CROSS, MSG, SW_SHOW,
-    WDA_EXCLUDEFROMCAPTURE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    GetMessageW, GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible,
+    LoadCursorW, PostQuitMessage, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_CROSS, MSG,
+    SWP_NOACTIVATE, SW_HIDE, SW_SHOW, SW_SHOWNA, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 #[derive(Clone, Copy)]
@@ -244,7 +244,6 @@ fn run_picker(mode: PickerMode) -> (Option<(i32, i32, u32, u32)>, Option<(isize,
         if hwnd.0.is_null() {
             return (None, None);
         }
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
         let mut st = Box::new(PickerState {
             mode,
@@ -281,11 +280,202 @@ pub fn pick_screen_region() -> Option<(i32, i32, u32, u32)> {
     run_picker(PickerMode::Region).0
 }
 
+#[allow(dead_code)]
 pub fn pick_target_window(exclude_hwnd: HWND) -> Option<(isize, i32, i32, u32, u32)> {
     run_picker(PickerMode::Window {
         exclude_hwnd: exclude_hwnd.0 as isize,
     })
     .1
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenWindowInfo {
+    pub hwnd_raw: isize,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Liệt kê các cửa sổ đang mở có tiêu đề để người dùng chọn trong Context Menu.
+pub fn list_open_windows(exclude_hwnd: HWND) -> Vec<OpenWindowInfo> {
+    struct ListCtx {
+        exclude: isize,
+        items: Vec<OpenWindowInfo>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut ListCtx);
+        let raw = hwnd.0 as isize;
+        if raw == ctx.exclude || ctx.items.len() >= 10 {
+            return BOOL(1);
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+        if title.is_empty() || title.eq_ignore_ascii_case("Program Manager") {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() {
+            let w = ((rc.right - rc.left) & !1).max(0) as u32;
+            let h = ((rc.bottom - rc.top) & !1).max(0) as u32;
+            if w >= 64 && h >= 64 {
+                ctx.items.push(OpenWindowInfo {
+                    hwnd_raw: raw,
+                    title,
+                    x: rc.left,
+                    y: rc.top,
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = ListCtx {
+        exclude: exclude_hwnd.0 as isize,
+        items: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.items
+}
+
+/// Khung tô xanh dương (click-through) đánh dấu vùng hoặc cửa sổ đang được chọn để quay.
+pub struct SelectionFrameOverlay {
+    hwnd: HWND,
+    surface: Option<D2dLayeredSurface>,
+}
+
+unsafe extern "system" fn selection_frame_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+impl SelectionFrameOverlay {
+    pub fn new() -> Self {
+        unsafe {
+            let class_name = to_wide_null("MiRecorderSelectionFrameWnd");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(selection_frame_wnd_proc),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let title = to_wide_null("mirecord Selection");
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_default();
+
+            Self {
+                hwnd,
+                surface: None,
+            }
+        }
+    }
+
+    pub fn show_rect(&mut self, x: i32, y: i32, width: u32, height: u32) {
+        if self.hwnd.0.is_null() || width < 16 || height < 16 {
+            return;
+        }
+        let s = get_system_dpi_scale().max(1.0);
+        let lw = width as f32 / s;
+        let lh = height as f32 / s;
+        let need_new = self
+            .surface
+            .as_ref()
+            .is_none_or(|sf| sf.width != width as i32 || sf.height != height as i32);
+        if need_new {
+            self.surface = D2dLayeredSurface::new_scaled(lw, lh, s).ok();
+        }
+        let Some(surf) = self.surface.as_ref() else {
+            return;
+        };
+        if surf.begin_draw().is_ok() {
+            let rc = D2D_RECT_F {
+                left: 1.5,
+                top: 1.5,
+                right: lw - 1.5,
+                bottom: lh - 1.5,
+            };
+            if let (Ok(fill_b), Ok(border_b)) = (
+                surf.brush(color_rgba(59, 130, 246, 0.12)),
+                surf.brush(color_rgb(59, 130, 246)),
+            ) {
+                surf.fill_rounded_rect(rc, 2.0, &fill_b);
+                surf.draw_rounded_rect(rc, 2.0, 3.0, &border_b);
+            }
+            surf.end_draw();
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                surf.width,
+                surf.height,
+                SWP_NOACTIVATE,
+            );
+            surf.present(self.hwnd, x, y);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+        }
+    }
+
+    pub fn hide(&self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+impl Drop for SelectionFrameOverlay {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
 }
 
 fn unpack_xy(lparam: LPARAM) -> (i32, i32) {

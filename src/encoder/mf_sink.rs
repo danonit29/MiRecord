@@ -149,6 +149,7 @@ impl MfMp4Sink {
                 VideoCodec::Av1 => 6,
             };
             let base_bitrate = match quality {
+                QualityPreset::Compact => (pixels * 2 * fps_mult).clamp(2_500_000, 6_000_000),
                 QualityPreset::Auto => {
                     // Tự động cân chỉnh theo độ phân giải, FPS và hiệu suất nén của Codec
                     if pixels <= 1_280 * 720 {
@@ -159,9 +160,7 @@ impl MfMp4Sink {
                         (pixels * 3 * fps_mult).clamp(10_000_000, 24_000_000)
                     }
                 }
-                QualityPreset::Compact => (pixels * 2 * fps_mult).clamp(2_500_000, 6_000_000),
-                QualityPreset::Balanced => (pixels * 4 * fps_mult).clamp(5_000_000, 14_000_000),
-                QualityPreset::Ultra => (pixels * 10 * fps_mult).clamp(20_000_000, 44_000_000),
+                QualityPreset::High => (pixels * 10 * fps_mult).clamp(20_000_000, 44_000_000),
             };
             let target_bitrate = (base_bitrate * codec_factor_num / 10).max(2_000_000);
             let subtype = match codec {

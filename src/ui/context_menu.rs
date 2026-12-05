@@ -1,5 +1,6 @@
 use crate::encoder::probe::EncoderCapabilities;
 use crate::platform::d2d::{color_rgb, color_rgba, snap_to_pixel, D2dLayeredSurface};
+use crate::platform::picker::OpenWindowInfo;
 use crate::storage::config::{EncodingEngine, QualityPreset, RecordingMode, VideoCodec};
 use std::path::PathBuf;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -15,6 +16,7 @@ pub const CTX_MENU_W: f32 = 256.0;
 pub enum ContextMenuPage {
     Root,
     RecordingMode,
+    WindowList,
     EncodingEngine,
     VideoQuality,
     RecentRecordings,
@@ -31,6 +33,7 @@ pub enum ContextMenuAction {
     OpenRecent(usize),
     Navigate(ContextMenuPage),
     SetRecordingMode(RecordingMode),
+    SelectOpenWindow(usize),
     SetEncodingEngine(EncodingEngine),
     SetVideoCodec(VideoCodec),
     SetVideoFps(u32),
@@ -54,6 +57,7 @@ pub struct ContextMenuData<'a> {
     pub quality_preset: QualityPreset,
     pub caps: &'a EncoderCapabilities,
     pub recent_recordings: &'a [PathBuf],
+    pub open_windows: &'a [OpenWindowInfo],
     pub hovered_idx: Option<usize>,
 }
 
@@ -222,12 +226,12 @@ fn build_rows(data: &ContextMenuData<'_>) -> Vec<MenuRowKind> {
             },
             MenuRowKind::Action {
                 label: "Window".to_string(),
-                right_hint: Some("Pick".to_string()),
+                right_hint: Some("List".to_string()),
                 checked: data.recording_mode == RecordingMode::Window,
                 disabled: data.is_recording,
                 is_danger: false,
-                has_arrow: false,
-                action: ContextMenuAction::SetRecordingMode(RecordingMode::Window),
+                has_arrow: true,
+                action: ContextMenuAction::Navigate(ContextMenuPage::WindowList),
             },
             MenuRowKind::Action {
                 label: "Custom Region".to_string(),
@@ -239,6 +243,41 @@ fn build_rows(data: &ContextMenuData<'_>) -> Vec<MenuRowKind> {
                 action: ContextMenuAction::SetRecordingMode(RecordingMode::Region),
             },
         ],
+        ContextMenuPage::WindowList => {
+            let mut rows = vec![
+                MenuRowKind::Action {
+                    label: "← Select Window".to_string(),
+                    right_hint: None,
+                    checked: false,
+                    disabled: false,
+                    is_danger: false,
+                    has_arrow: false,
+                    action: ContextMenuAction::Navigate(ContextMenuPage::RecordingMode),
+                },
+                MenuRowKind::Separator,
+            ];
+            if data.open_windows.is_empty() {
+                rows.push(MenuRowKind::Header("Không có cửa sổ nào đang mở".to_string()));
+            } else {
+                for (i, w) in data.open_windows.iter().take(10).enumerate() {
+                    let short_title: String = if w.title.chars().count() > 26 {
+                        format!("{}…", w.title.chars().take(25).collect::<String>())
+                    } else {
+                        w.title.clone()
+                    };
+                    rows.push(MenuRowKind::Action {
+                        label: short_title,
+                        right_hint: Some(format!("{}×{}", w.width, w.height)),
+                        checked: false,
+                        disabled: data.is_recording,
+                        is_danger: false,
+                        has_arrow: false,
+                        action: ContextMenuAction::SelectOpenWindow(i),
+                    });
+                }
+            }
+            rows
+        }
         ContextMenuPage::EncodingEngine => vec![
             MenuRowKind::Action {
                 label: "← Encoding Engine".to_string(),
@@ -327,15 +366,6 @@ fn build_rows(data: &ContextMenuData<'_>) -> Vec<MenuRowKind> {
                 MenuRowKind::Separator,
                 MenuRowKind::Header("Size & Quality (VBR)".to_string()),
                 MenuRowKind::Action {
-                    label: QualityPreset::Auto.label().to_string(),
-                    right_hint: None,
-                    checked: data.quality_preset == QualityPreset::Auto,
-                    disabled: data.is_recording,
-                    is_danger: false,
-                    has_arrow: false,
-                    action: ContextMenuAction::SetQualityPreset(QualityPreset::Auto),
-                },
-                MenuRowKind::Action {
                     label: QualityPreset::Compact.label().to_string(),
                     right_hint: None,
                     checked: data.quality_preset == QualityPreset::Compact,
@@ -345,22 +375,22 @@ fn build_rows(data: &ContextMenuData<'_>) -> Vec<MenuRowKind> {
                     action: ContextMenuAction::SetQualityPreset(QualityPreset::Compact),
                 },
                 MenuRowKind::Action {
-                    label: QualityPreset::Balanced.label().to_string(),
+                    label: QualityPreset::Auto.label().to_string(),
                     right_hint: None,
-                    checked: data.quality_preset == QualityPreset::Balanced,
+                    checked: data.quality_preset == QualityPreset::Auto,
                     disabled: data.is_recording,
                     is_danger: false,
                     has_arrow: false,
-                    action: ContextMenuAction::SetQualityPreset(QualityPreset::Balanced),
+                    action: ContextMenuAction::SetQualityPreset(QualityPreset::Auto),
                 },
                 MenuRowKind::Action {
-                    label: QualityPreset::Ultra.label().to_string(),
+                    label: QualityPreset::High.label().to_string(),
                     right_hint: None,
-                    checked: data.quality_preset == QualityPreset::Ultra,
+                    checked: data.quality_preset == QualityPreset::High,
                     disabled: data.is_recording,
                     is_danger: false,
                     has_arrow: false,
-                    action: ContextMenuAction::SetQualityPreset(QualityPreset::Ultra),
+                    action: ContextMenuAction::SetQualityPreset(QualityPreset::High),
                 },
                 MenuRowKind::Separator,
                 MenuRowKind::Header("Frame Rate".to_string()),
@@ -573,7 +603,6 @@ pub fn render_context_menu(
     };
 
     let mut y = card.top + 8.0;
-    let mut action_idx = 0usize;
 
     for row in rows {
         match row {
@@ -608,7 +637,8 @@ pub fn render_context_menu(
                     bottom: y + 30.0,
                 };
 
-                let is_hovered = !disabled && data.hovered_idx == Some(action_idx);
+                let hit_idx = hits.len();
+                let is_hovered = !disabled && data.hovered_idx == Some(hit_idx);
                 if is_hovered {
                     surface.fill_rounded_rect(row_rc, 7.0, &hover_bg);
                 }
@@ -663,7 +693,6 @@ pub fn render_context_menu(
                 if !disabled {
                     hits.push((row_rc, action));
                 }
-                action_idx += 1;
                 y += 30.0;
             }
         }

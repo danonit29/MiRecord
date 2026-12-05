@@ -5,7 +5,9 @@ use crate::platform::d2d::{
     color_rgb, color_rgba, snap_stroke_center, snap_to_pixel, D2dLayeredSurface,
 };
 use crate::platform::overlay::{AnnotationOverlay, CountdownOverlay};
-use crate::platform::picker::{pick_screen_region, pick_target_window};
+use crate::platform::picker::{
+    list_open_windows, pick_screen_region, OpenWindowInfo, SelectionFrameOverlay,
+};
 use crate::platform::win32::{
     get_dpi_scale_for_hwnd, get_primary_screen_size, is_escape_key_down,
     play_recording_start_chime, to_wide_null,
@@ -36,13 +38,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE,
-    SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW,
+    WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -578,6 +579,8 @@ struct AppState {
     config: AppConfig,
     encoder_caps: EncoderCapabilities,
     capture_target: CaptureTarget,
+    open_windows: Vec<OpenWindowInfo>,
+    selection_frame: SelectionFrameOverlay,
 
     session: Option<RecordingSession>,
     countdown_started_at: Option<Instant>,
@@ -706,7 +709,6 @@ impl AppState {
             );
             self.redraw_popover();
             let _ = ShowWindow(self.popover_hwnd, SW_SHOW);
-            let _ = SetWindowDisplayAffinity(self.popover_hwnd, WDA_EXCLUDEFROMCAPTURE);
             let _ = SetForegroundWindow(self.popover_hwnd);
         }
         self.redraw_toolbar();
@@ -787,6 +789,7 @@ impl AppState {
             quality_preset: self.config.quality_preset,
             caps: &self.encoder_caps,
             recent_recordings: &self.config.recent_recordings,
+            open_windows: &self.open_windows,
             hovered_idx: self.ctx_hovered,
         };
         let (lw, lh) = context_menu_logical_size(&data);
@@ -831,7 +834,6 @@ impl AppState {
             );
             surf.present(self.ctx_hwnd, x, y);
             let _ = ShowWindow(self.ctx_hwnd, SW_SHOW);
-            let _ = SetWindowDisplayAffinity(self.ctx_hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
     }
 
@@ -870,6 +872,9 @@ impl AppState {
                 }
             }
             ContextMenuAction::Navigate(page) => {
+                if page == ContextMenuPage::WindowList {
+                    self.open_windows = list_open_windows(self.toolbar_hwnd);
+                }
                 self.ctx_page = page;
                 self.ctx_hovered = None;
                 self.redraw_context_menu_at(None);
@@ -879,6 +884,7 @@ impl AppState {
                     RecordingMode::FullScreen => {
                         self.config.recording_mode = RecordingMode::FullScreen;
                         self.capture_target = CaptureTarget::FullScreen;
+                        self.selection_frame.hide();
                         self.config.save();
                         self.redraw_context_menu_at(None);
                     }
@@ -892,24 +898,30 @@ impl AppState {
                                 width,
                                 height,
                             };
+                            self.selection_frame.show_rect(x, y, width, height);
                             self.config.save();
                         }
                     }
                     RecordingMode::Window => {
-                        self.close_context_menu();
-                        if let Some((hwnd_raw, _, _, width, height)) =
-                            pick_target_window(self.toolbar_hwnd)
-                        {
-                            self.config.recording_mode = RecordingMode::Window;
-                            self.capture_target = CaptureTarget::Window {
-                                hwnd_raw,
-                                width,
-                                height,
-                            };
-                            self.config.save();
-                        }
+                        self.open_windows = list_open_windows(self.toolbar_hwnd);
+                        self.ctx_page = ContextMenuPage::WindowList;
+                        self.ctx_hovered = None;
+                        self.redraw_context_menu_at(None);
                     }
                 }
+            }
+            ContextMenuAction::SelectOpenWindow(idx) => {
+                if let Some(w) = self.open_windows.get(idx).cloned() {
+                    self.config.recording_mode = RecordingMode::Window;
+                    self.capture_target = CaptureTarget::Window {
+                        hwnd_raw: w.hwnd_raw,
+                        width: w.width,
+                        height: w.height,
+                    };
+                    self.selection_frame.show_rect(w.x, w.y, w.width, w.height);
+                    self.config.save();
+                }
+                self.close_context_menu();
             }
             ContextMenuAction::SetEncodingEngine(engine) => {
                 self.config.encoding_engine = engine;
@@ -973,6 +985,7 @@ impl AppState {
     }
 
     fn start_recording_now(&mut self) {
+        self.selection_frame.hide();
         self.sync_audio();
         let opts = RecordingOptions {
             engine: self.config.encoding_engine,
@@ -1233,7 +1246,6 @@ pub fn run_toolbar_app() -> Result<(), String> {
             None,
         )
         .map_err(|e| format!("CreateWindowExW context menu failed: {}", e))?;
-        let _ = SetWindowDisplayAffinity(ctx_hwnd, WDA_EXCLUDEFROMCAPTURE);
 
         let config = AppConfig::load();
         if !config.always_on_top {
@@ -1284,6 +1296,8 @@ pub fn run_toolbar_app() -> Result<(), String> {
             config,
             encoder_caps,
             capture_target: CaptureTarget::FullScreen,
+            open_windows: Vec::new(),
+            selection_frame: SelectionFrameOverlay::new(),
             session: None,
             countdown_started_at: None,
             countdown_overlay: CountdownOverlay::new(),
