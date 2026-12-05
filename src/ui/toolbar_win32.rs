@@ -27,8 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
-    SWP_NOACTIVATE, SW_HIDE, SW_MINIMIZE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_CLOSE,
-    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
+    SWP_NOACTIVATE, SW_HIDE, SW_MINIMIZE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
+    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
     WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -703,8 +703,18 @@ impl AppState {
 
     fn start_recording_now(&mut self) {
         self.sync_audio();
+        // Exclude toolbar/popover only while actively recording so Win+Shift+S can capture them when idle
+        unsafe {
+            let _ = SetWindowDisplayAffinity(self.toolbar_hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let _ = SetWindowDisplayAffinity(self.popover_hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
         if let Ok(sess) = RecordingSession::start(Arc::clone(&self.audio_params)) {
             self.session = Some(sess);
+        } else {
+            unsafe {
+                let _ = SetWindowDisplayAffinity(self.toolbar_hwnd, WDA_NONE);
+                let _ = SetWindowDisplayAffinity(self.popover_hwnd, WDA_NONE);
+            }
         }
         self.redraw_toolbar();
     }
@@ -714,6 +724,10 @@ impl AppState {
         self.countdown_overlay.set_digit(None);
         if let Some(sess) = self.session.take() {
             let _ = sess.stop_and_save();
+        }
+        unsafe {
+            let _ = SetWindowDisplayAffinity(self.toolbar_hwnd, WDA_NONE);
+            let _ = SetWindowDisplayAffinity(self.popover_hwnd, WDA_NONE);
         }
         self.redraw_toolbar();
     }
@@ -924,9 +938,6 @@ pub fn run_toolbar_app() -> Result<(), String> {
             None,
         )
         .map_err(|e| format!("CreateWindowExW popover failed: {}", e))?;
-
-        let _ = SetWindowDisplayAffinity(toolbar_hwnd, WDA_EXCLUDEFROMCAPTURE);
-        let _ = SetWindowDisplayAffinity(popover_hwnd, WDA_EXCLUDEFROMCAPTURE);
 
         let toolbar_surface = D2dLayeredSurface::new(TOOLBAR_WIN_W, TOOLBAR_WIN_H)?;
         let audio_params = Arc::new(AudioControlParams::new(true, true, 1.0, 1.5, true));

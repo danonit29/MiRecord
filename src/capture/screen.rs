@@ -9,8 +9,12 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+    GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, SRCCOPY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, ICONINFO,
 };
 
 enum CaptureBackend {
@@ -123,10 +127,14 @@ impl ScreenCapturer {
                             }
                         }
                         let _ = duplication.ReleaseFrame();
-                        return Ok(self.last_frame.clone());
+                        let mut out = self.last_frame.clone();
+                        composite_mouse_cursor(&mut out, self.width, self.height);
+                        return Ok(out);
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        return Ok(self.last_frame.clone());
+                        let mut out = self.last_frame.clone();
+                        composite_mouse_cursor(&mut out, self.width, self.height);
+                        return Ok(out);
                     }
                     Err(_) => {
                         fallback_to_gdi = true;
@@ -140,7 +148,9 @@ impl ScreenCapturer {
         }
 
         self.capture_gdi()?;
-        Ok(self.last_frame.clone())
+        let mut out = self.last_frame.clone();
+        composite_mouse_cursor(&mut out, self.width, self.height);
+        Ok(out)
     }
 
     fn capture_gdi(&mut self) -> Result<(), String> {
@@ -195,5 +205,114 @@ impl ScreenCapturer {
             ReleaseDC(None, hdc_screen);
         }
         Ok(())
+    }
+}
+
+/// Draw the real Windows system cursor (with hotspot, alpha, and XOR/I-beam support) onto a BGRA frame.
+fn composite_mouse_cursor(frame: &mut [u8], width: u32, height: u32) {
+    unsafe {
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut ci).is_err() || ci.flags != CURSOR_SHOWING || ci.hCursor.0.is_null() {
+            return;
+        }
+
+        let mut ii = ICONINFO::default();
+        let (hot_x, hot_y) = if GetIconInfo(HICON(ci.hCursor.0), &mut ii).is_ok() {
+            if !ii.hbmMask.is_invalid() {
+                let _ = DeleteObject(ii.hbmMask);
+            }
+            if !ii.hbmColor.is_invalid() {
+                let _ = DeleteObject(ii.hbmColor);
+            }
+            (ii.xHotspot as i32, ii.yHotspot as i32)
+        } else {
+            (0, 0)
+        };
+
+        let draw_x = ci.ptScreenPos.x - hot_x;
+        let draw_y = ci.ptScreenPos.y - hot_y;
+
+        let patch: i32 = 64;
+        let fw = width as i32;
+        let fh = height as i32;
+
+        // Visible intersection between [draw_x..draw_x+patch] and [0..fw]
+        let x0 = draw_x.max(0);
+        let y0 = draw_y.max(0);
+        let x1 = (draw_x + patch).min(fw);
+        let y1 = (draw_y + patch).min(fh);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: patch,
+                biHeight: -patch,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hdc_screen = GetDC(None);
+        let Ok(hbmp) = CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        else {
+            ReleaseDC(None, hdc_screen);
+            return;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(hbmp);
+            ReleaseDC(None, hdc_screen);
+            return;
+        }
+
+        let patch_bytes = std::slice::from_raw_parts_mut(bits as *mut u8, (patch * patch * 4) as usize);
+        patch_bytes.fill(0);
+
+        // Copy background patch from captured screen frame
+        let copy_cols = (x1 - x0) as usize * 4;
+        for y in y0..y1 {
+            let src_off = ((y * fw + x0) * 4) as usize;
+            let dst_off = (((y - draw_y) * patch + (x0 - draw_x)) * 4) as usize;
+            patch_bytes[dst_off..dst_off + copy_cols]
+                .copy_from_slice(&frame[src_off..src_off + copy_cols]);
+        }
+
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        let old_obj = SelectObject(hdc_mem, hbmp);
+
+        // Render system cursor onto the copied desktop background
+        let _ = DrawIconEx(
+            hdc_mem,
+            0,
+            0,
+            HICON(ci.hCursor.0),
+            0,
+            0,
+            0,
+            None,
+            DI_NORMAL,
+        );
+
+        // Copy composited cursor patch back to the frame
+        for y in y0..y1 {
+            let dst_off = ((y * fw + x0) * 4) as usize;
+            let src_off = (((y - draw_y) * patch + (x0 - draw_x)) * 4) as usize;
+            frame[dst_off..dst_off + copy_cols]
+                .copy_from_slice(&patch_bytes[src_off..src_off + copy_cols]);
+        }
+
+        SelectObject(hdc_mem, old_obj);
+        let _ = DeleteDC(hdc_mem);
+        let _ = DeleteObject(hbmp);
+        ReleaseDC(None, hdc_screen);
     }
 }
