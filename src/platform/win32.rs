@@ -11,8 +11,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetSystemMetrics, LoadIconW, SetWindowPos, HICON, HWND_TOPMOST, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    FindWindowW, GetSystemMetrics, LoadIconW, LoadImageW, SetWindowPos, HICON, HWND_TOPMOST,
+    IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
 };
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -148,6 +148,16 @@ pub fn load_app_icon() -> HICON {
             return HICON::default();
         };
         let hinst = HINSTANCE(hmod.0);
+        if let Ok(h) = LoadImageW(
+            hinst,
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            256,
+            256,
+            LR_DEFAULTCOLOR,
+        ) {
+            return HICON(h.0);
+        }
         LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default()
     }
 }
