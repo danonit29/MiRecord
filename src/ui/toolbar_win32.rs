@@ -9,7 +9,7 @@ use crate::platform::picker::{
     list_open_windows, pick_screen_region, OpenWindowInfo, SelectionFrameOverlay,
 };
 use crate::platform::win32::{
-    get_dpi_scale_for_hwnd, get_primary_screen_size, is_escape_key_down,
+    get_dpi_scale_for_hwnd, get_primary_screen_size, is_escape_key_down, load_app_icon,
     play_recording_start_chime, to_wide_null,
 };
 use crate::recorder::{CaptureTarget, RecordingOptions, RecordingSession};
@@ -1166,11 +1166,14 @@ pub fn run_toolbar_app() -> Result<(), String> {
     unsafe {
         let default_cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
 
+        let app_icon = load_app_icon();
         let tb_class = to_wide_null("MiRecorderToolbarD2DWnd");
         let tb_wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(toolbar_wnd_proc),
+            hIcon: app_icon,
+            hIconSm: app_icon,
             hCursor: default_cursor,
             lpszClassName: PCWSTR(tb_class.as_ptr()),
             ..Default::default()

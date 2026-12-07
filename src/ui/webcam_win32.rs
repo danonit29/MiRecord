@@ -1,5 +1,7 @@
 use crate::capture::webcam::{WebcamFrame, WebcamRunner};
-use crate::platform::win32::{get_primary_screen_size, get_system_dpi_scale, to_wide_null};
+use crate::platform::win32::{
+    get_primary_screen_size, get_system_dpi_scale, load_app_icon, to_wide_null,
+};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -566,11 +568,14 @@ fn run_pip_thread(
             return;
         };
 
+        let app_icon = load_app_icon();
         let class_name = to_wide_null("MiRecorderWebcamPipWnd");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(pip_wnd_proc),
+            hIcon: app_icon,
+            hIconSm: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()

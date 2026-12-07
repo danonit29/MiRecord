@@ -2,16 +2,17 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::OnceLock;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HINSTANCE, HWND};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetSystemMetrics, SetWindowPos, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    FindWindowW, GetSystemMetrics, LoadIconW, SetWindowPos, HICON, HWND_TOPMOST, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
 };
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -138,4 +139,15 @@ fn build_start_chime_wav() -> Vec<u8> {
         buf.extend_from_slice(&sample.to_le_bytes());
     }
     buf
+}
+
+/// Nạp icon ứng dụng được nhúng từ resource của file .exe (ID = 1).
+pub fn load_app_icon() -> HICON {
+    unsafe {
+        let Ok(hmod) = GetModuleHandleW(None) else {
+            return HICON::default();
+        };
+        let hinst = HINSTANCE(hmod.0);
+        LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default()
+    }
 }
