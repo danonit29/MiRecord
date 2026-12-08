@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="MiRecord Logo" width="110" />
+</p>
+
 # MiRecord
 
 **MiRecord** is an ultra-lightweight screen recorder for Windows written entirely in **Pure Rust**, focused on instant launch-and-record simplicity with automatic saving to `%USERPROFILE%\Videos\MiRecord`.
