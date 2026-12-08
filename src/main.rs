@@ -7,6 +7,7 @@ mod encoder;
 mod platform;
 mod recorder;
 mod storage;
+#[path = "../mirecord.desktop.rustnative/mod.rs"]
 mod ui;
 
 use crate::platform::d2d::D2dLayeredSurface;

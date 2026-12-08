@@ -21,6 +21,11 @@ j:\MiRecord\
 ├── assets\
 │   ├── logo.png              # Logo chuẩn 512x512
 │   └── icon.ico              # Multi-size Windows icon (16, 24, 32, 48, 64, 256 px)
+├── mirecord.desktop.rustnative\ # Giao diện Desktop Pure Rust + Direct2D
+│   ├── toolbar_win32.rs      # Thanh điều khiển nổi + event loop chính
+│   ├── popover_win32.rs      # Popover Audio/Mic/Webcam (tự lật lên trên khi gần đáy)
+│   ├── context_menu.rs       # Menu chuột phải Direct2D phân trang động
+│   └── webcam_win32.rs       # Cửa sổ Webcam độc lập (Direct2D GPU, Matrix3x2 mirror)
 ├── publish\                  # Thư mục xuất MiRecord.exe (được ignore khỏi Git)
 ├── src\
 │   ├── main.rs               # Entry point, bật Per-Monitor DPI V2 & chế độ --diag-render
@@ -45,14 +50,9 @@ j:\MiRecord\
 │   │   ├── overlay.rs        # CountdownOverlay (3-2-1) & AnnotationOverlay (Vector Live Draw)
 │   │   ├── picker.rs         # Chọn vùng Region, liệt kê cửa sổ & khung tô xanh dương
 │   │   └── win32.rs          # DPI helpers, chime WAV synthesis, load_app_icon (256px)
-│   ├── storage\
-│   │   ├── config.rs         # Lưu/tải %LOCALAPPDATA%\MiRecord\config.ini (atomic write)
-│   │   └── paths.rs          # Quản lý %USERPROFILE%\Videos\MiRecord & ShellExecuteW
-│   └── ui\
-│       ├── toolbar_win32.rs  # Thanh điều khiển nổi + event loop chính
-│       ├── popover_win32.rs  # Popover Audio/Mic/Webcam (tự lật lên trên khi gần đáy)
-│       ├── context_menu.rs   # Menu chuột phải Direct2D phân trang động
-│       └── webcam_win32.rs   # Cửa sổ Webcam độc lập (Direct2D GPU, Matrix3x2 mirror)
+│   └── storage\
+│       ├── config.rs         # Lưu/tải %LOCALAPPDATA%\MiRecord\config.ini (atomic write)
+│       └── paths.rs          # Quản lý %USERPROFILE%\Videos\MiRecord & ShellExecuteW
 ├── build.rs                  # Nhúng assets/icon.ico & metadata MiRecord vào PE resource
 ├── build.bat                 # Script tự động build Release & xuất publish\MiRecord.exe
 └── workflow.md               # Tài liệu quy trình & tiêu chuẩn kỹ thuật (file này)
