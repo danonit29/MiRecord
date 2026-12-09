@@ -33,3 +33,22 @@ cargo build --release
 .\target\release\MiRecord.exe
 ```
 Or run the pre-built binary directly from `.\publish\MiRecord.exe`.
+
+<div align="center">
+<i> Tôi yêu em âm thầm không hy vọng, <br>
+Lúc ruột rè hầm hực lòng ghen, <br>
+Tôi yêu em, yêu chân thành đằm thắm <br>
+Cầu cho em được người như tôi đã yêu em. <br><br>
+
+Trước mặt em tôi trầm ngâm đứng lặng <br>
+Không thể rời khỏi ánh mắt của em <br>
+Và tôi nói: em ơi, em đẹp lắm <br>
+Mà thâm tâm: Anh quá đỗi yêu em <br>
+</i>
+</div>
+
+<i>Tú ơi, anh yêu em nhiều lắm❤️</i>
+
+
+
+
