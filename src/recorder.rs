@@ -93,17 +93,17 @@ impl RecordingSession {
         };
         let target_fps = options.fps.clamp(15, 120);
 
-        let clock = Arc::new(MasterClock::new());
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let (tx_video, rx_video) = bounded::<MediaPacket>(4);
         let (tx_audio, rx_audio) = bounded::<MediaPacket>(32);
         let (tx_ctrl, rx_ctrl) = bounded::<MediaPacket>(2);
+        let (tx_ready, rx_ready) = bounded::<Result<(), String>>(1);
 
         // Luồng Encoder & Muxer (Media Foundation SinkWriter)
         let enc_path = output_path.clone();
         let encoder_handle = thread::spawn(move || -> Result<PathBuf, String> {
-            let mut sink = MfMp4Sink::new_with_options(
+            let mut sink = match MfMp4Sink::new_with_options(
                 enc_path,
                 out_w,
                 out_h,
@@ -111,7 +111,16 @@ impl RecordingSession {
                 options.engine,
                 options.codec,
                 options.quality,
-            )?;
+            ) {
+                Ok(s) => {
+                    let _ = tx_ready.send(Ok(()));
+                    s
+                }
+                Err(e) => {
+                    let _ = tx_ready.send(Err(e.clone()));
+                    return Err(e);
+                }
+            };
             let mut last_video_pts: i64 = -1;
             let mut last_audio_pts: i64 = -1;
 
@@ -149,6 +158,20 @@ impl RecordingSession {
 
             sink.finalize()
         });
+
+        // Chờ Media Foundation SinkWriter sẵn sàng trước khi chạy MasterClock và luồng capture
+        match rx_ready.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = encoder_handle.join();
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = encoder_handle.join();
+                return Err("Encoder thread exited before initialization".to_string());
+            }
+        }
+        let clock = Arc::new(MasterClock::new());
 
         // Luồng Screen Capture
         let stop_v = Arc::clone(&stop_flag);

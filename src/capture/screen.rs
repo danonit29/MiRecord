@@ -39,7 +39,7 @@ impl ScreenCapturer {
         if let Ok(d3d) = D3dContext::new() {
             if let Ok((duplication, width, height)) = d3d.create_duplication() {
                 let last_frame = vec![0u8; (width * height * 4) as usize];
-                return Ok(Self {
+                let mut cap = Self {
                     backend: CaptureBackend::Dxgi {
                         d3d,
                         duplication,
@@ -48,7 +48,10 @@ impl ScreenCapturer {
                     width,
                     height,
                     last_frame,
-                });
+                };
+                // Seed initial desktop frame via GDI so first DXGI timeouts never emit a black frame.
+                let _ = cap.capture_gdi();
+                return Ok(cap);
             }
         }
 
@@ -78,50 +81,60 @@ impl ScreenCapturer {
                 let mut resource: Option<IDXGIResource> = None;
                 match duplication.AcquireNextFrame(16, &mut frame_info, &mut resource) {
                     Ok(()) => {
-                        if let Some(res) = resource {
-                            if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
-                                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                                tex.GetDesc(&mut desc);
+                        // Only copy the desktop texture when a new desktop image was actually presented;
+                        // cursor-only updates have LastPresentTime == 0 and must not overwrite last_frame.
+                        if frame_info.LastPresentTime != 0 {
+                            if let Some(res) = resource {
+                                if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
+                                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                    tex.GetDesc(&mut desc);
 
-                                let need_staging = staging.is_none();
-                                if need_staging {
-                                    let mut staging_desc = desc;
-                                    staging_desc.Usage = D3D11_USAGE_STAGING;
-                                    staging_desc.BindFlags = 0;
-                                    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                                    staging_desc.MiscFlags = 0;
-                                    let mut new_staging = None;
-                                    if d3d
-                                        .device
-                                        .CreateTexture2D(&staging_desc, None, Some(&mut new_staging))
-                                        .is_ok()
-                                    {
-                                        *staging = new_staging;
-                                    }
-                                }
-
-                                if let Some(st) = staging.as_ref() {
-                                    d3d.context.CopyResource(st, &tex);
-                                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                                    if d3d
-                                        .context
-                                        .Map(st, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                        .is_ok()
-                                    {
-                                        let row_bytes = (self.width * 4) as usize;
-                                        let pitch = mapped.RowPitch as usize;
-                                        let src_base = mapped.pData as *const u8;
-                                        let max_h = self.height.min(desc.Height) as usize;
-                                        for y in 0..max_h {
-                                            let src_row = std::slice::from_raw_parts(
-                                                src_base.add(y * pitch),
-                                                row_bytes,
-                                            );
-                                            let dst_start = y * row_bytes;
-                                            self.last_frame[dst_start..dst_start + row_bytes]
-                                                .copy_from_slice(src_row);
+                                    let need_staging = staging.is_none();
+                                    if need_staging {
+                                        let mut staging_desc = desc;
+                                        staging_desc.Usage = D3D11_USAGE_STAGING;
+                                        staging_desc.BindFlags = 0;
+                                        staging_desc.CPUAccessFlags =
+                                            D3D11_CPU_ACCESS_READ.0 as u32;
+                                        staging_desc.MiscFlags = 0;
+                                        let mut new_staging = None;
+                                        if d3d
+                                            .device
+                                            .CreateTexture2D(
+                                                &staging_desc,
+                                                None,
+                                                Some(&mut new_staging),
+                                            )
+                                            .is_ok()
+                                        {
+                                            *staging = new_staging;
                                         }
-                                        d3d.context.Unmap(st, 0);
+                                    }
+
+                                    if let Some(st) = staging.as_ref() {
+                                        d3d.context.CopyResource(st, &tex);
+                                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                        if d3d
+                                            .context
+                                            .Map(st, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                            .is_ok()
+                                        {
+                                            let row_bytes = (self.width * 4) as usize;
+                                            let pitch = mapped.RowPitch as usize;
+                                            let src_base = mapped.pData as *const u8;
+                                            let max_h = self.height.min(desc.Height) as usize;
+                                            for y in 0..max_h {
+                                                let src_row = std::slice::from_raw_parts(
+                                                    src_base.add(y * pitch),
+                                                    row_bytes,
+                                                );
+                                                let dst_start = y * row_bytes;
+                                                self.last_frame
+                                                    [dst_start..dst_start + row_bytes]
+                                                    .copy_from_slice(src_row);
+                                            }
+                                            d3d.context.Unmap(st, 0);
+                                        }
                                     }
                                 }
                             }
