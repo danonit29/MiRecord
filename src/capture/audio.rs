@@ -2,8 +2,8 @@ use crate::encoder::mf_sink::{AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPL
 use std::collections::VecDeque;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::System::Com::{
@@ -16,8 +16,9 @@ pub enum AudioSourceKind {
     Microphone,
 }
 
-/// Bộ thu âm WASAPI chuẩn 48kHz Stereo 16-bit PCM (nhờ Windows AutoConvertPCM).
+/// Bộ thu âm WASAPI chuẩn 48kHz Stereo 16-bit PCM (hỗ trợ tự phục hồi khi đổi thiết bị).
 pub struct WasapiCapture {
+    kind: AudioSourceKind,
     audio_client: IAudioClient,
     capture_client: IAudioCaptureClient,
     buffer: VecDeque<i16>,
@@ -84,6 +85,7 @@ impl WasapiCapture {
                 .map_err(|e| format!("IAudioClient::Start failed: {}", e))?;
 
             Ok(Self {
+                kind,
                 audio_client,
                 capture_client,
                 buffer: VecDeque::with_capacity(9600),
@@ -92,12 +94,35 @@ impl WasapiCapture {
         }
     }
 
+    fn try_recover(&mut self) {
+        if let Ok(mut new_cap) = Self::new(self.kind) {
+            unsafe {
+                let _ = self.audio_client.Stop();
+            }
+            self.audio_client = new_cap.audio_client.clone();
+            self.capture_client = new_cap.capture_client.clone();
+            self.buffer.clear();
+            // Đã chuyển quyền giữ client sang self, tránh Drop của new_cap gọi Stop()
+            if new_cap.com_initialized {
+                unsafe { CoUninitialize(); }
+            }
+            new_cap.com_initialized = false;
+            std::mem::forget(new_cap);
+        }
+    }
+
     /// Đọc toàn bộ gói âm thanh đang chờ từ WASAPI vào hàng đợi nội bộ.
     pub fn poll_packets(&mut self) {
         unsafe {
             loop {
-                let Ok(packet_frames) = self.capture_client.GetNextPacketSize() else {
-                    break;
+                let packet_frames = match self.capture_client.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                            self.try_recover();
+                        }
+                        break;
+                    }
                 };
                 if packet_frames == 0 {
                     break;
@@ -107,11 +132,13 @@ impl WasapiCapture {
                 let mut num_frames: u32 = 0;
                 let mut flags: u32 = 0;
 
-                if self
+                if let Err(e) = self
                     .capture_client
                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                    .is_err()
                 {
+                    if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                        self.try_recover();
+                    }
                     break;
                 }
 

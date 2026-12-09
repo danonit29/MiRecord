@@ -11,6 +11,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 const DEFAULT_TARGET_FPS: u32 = 60;
@@ -191,6 +194,9 @@ impl RecordingSession {
         let stop_a = Arc::clone(&stop_flag);
         let clock_a = Arc::clone(&clock);
         let audio_handle = thread::spawn(move || {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
             let mut mixer = AudioMixer::new();
             // Tạo jitter buffer ~25ms cho WASAPI tránh hụt mẫu (underrun) gây tiếng giựt
             thread::sleep(Duration::from_millis(25));

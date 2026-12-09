@@ -71,13 +71,24 @@ impl AudioControlParams {
     }
 }
 
-/// Real-time audio mixer for System Audio + Microphone with Far-Field AGC Boost & Soft Limiter.
+/// Real-time Float32 Audio DSP & Mixer:
+/// HPF 80 Hz -> Smooth Noise Gate -> Adaptive AGC / Soft-Knee Compressor -> Gain Smoothing -> Master Limiter.
 pub struct AudioMixer {
     system_cap: Option<WasapiCapture>,
     mic_cap: Option<WasapiCapture>,
-    sys_buf: Vec<i16>,
-    mic_buf: Vec<i16>,
+    sys_i16: Vec<i16>,
+    mic_i16: Vec<i16>,
+    sys_f32: Vec<f32>,
+    mic_f32: Vec<f32>,
+    // High-Pass Filter 80 Hz state (Left & Right)
+    hpf_prev_in: [f32; 2],
+    hpf_prev_out: [f32; 2],
+    // Smooth dynamic envelopes
+    gate_gain: f32,
     agc_gain: f32,
+    comp_gain: f32,
+    smooth_sys_gain: f32,
+    smooth_mic_gain: f32,
 }
 
 impl AudioMixer {
@@ -87,68 +98,100 @@ impl AudioMixer {
         Self {
             system_cap,
             mic_cap,
-            sys_buf: vec![0i16; CHUNK_SAMPLES],
-            mic_buf: vec![0i16; CHUNK_SAMPLES],
+            sys_i16: vec![0i16; CHUNK_SAMPLES],
+            mic_i16: vec![0i16; CHUNK_SAMPLES],
+            sys_f32: vec![0.0; CHUNK_SAMPLES],
+            mic_f32: vec![0.0; CHUNK_SAMPLES],
+            hpf_prev_in: [0.0; 2],
+            hpf_prev_out: [0.0; 2],
+            gate_gain: 1.0,
             agc_gain: 1.0,
+            comp_gain: 1.0,
+            smooth_sys_gain: 1.0,
+            smooth_mic_gain: 1.0,
         }
     }
 
-    /// Mix one 20ms chunk into 16-bit little-endian PCM bytes ready for AAC encoding.
+    /// Mix one 20ms chunk in Float32 and convert to 16-bit little-endian PCM bytes for AAC encoding.
     pub fn mix_chunk_bytes(&mut self, params: &AudioControlParams) -> Vec<u8> {
         let sys_on = params.system_enabled();
         let mic_on = params.mic_enabled();
-        let sys_gain = params.system_gain();
-        let mic_gain = params.mic_gain();
+        let target_sys_gain = if sys_on { params.system_gain() } else { 0.0 };
+        let target_mic_gain = if mic_on { params.mic_gain() } else { 0.0 };
         let far_field = params.mic_far_field_boost();
 
         if let Some(sys) = self.system_cap.as_mut() {
-            sys.pop_samples(CHUNK_SAMPLES, sys_on, &mut self.sys_buf);
+            sys.pop_samples(CHUNK_SAMPLES, sys_on, &mut self.sys_i16);
         } else {
-            self.sys_buf.fill(0);
+            self.sys_i16.fill(0);
         }
 
         if let Some(mic) = self.mic_cap.as_mut() {
-            mic.pop_samples(CHUNK_SAMPLES, mic_on, &mut self.mic_buf);
+            mic.pop_samples(CHUNK_SAMPLES, mic_on, &mut self.mic_i16);
         } else {
-            self.mic_buf.fill(0);
+            self.mic_i16.fill(0);
         }
 
-        // Far-field Auto Gain Control (AGC) with gentle noise floor gating for distant voices
-        let agc_factor = if mic_on && far_field {
-            let mut sum_sq = 0.0_f32;
-            for &s in &self.mic_buf {
-                let f = s as f32 / 32768.0;
-                sum_sq += f * f;
-            }
-            let rms = (sum_sq / (CHUNK_SAMPLES as f32)).sqrt();
+        // 1. Chuyển sang Float32 & lọc High-Pass 80 Hz cho Microphone (cắt ù quạt/môi trường)
+        const HPF_ALPHA: f32 = 0.9896;
+        let mut mic_sum_sq = 0.0_f32;
+        for i in 0..CHUNK_SAMPLES {
+            self.sys_f32[i] = self.sys_i16[i] as f32 / 32768.0;
 
-            let target_gain = if rms > 0.0045 {
-                // Lift distant quiet speech toward ~ -15 dBFS without over-amplifying loud speech
-                (0.18 / rms).clamp(1.0, 4.0)
-            } else {
-                // Soft noise gate when silent so room hiss is not boosted
-                0.35
-            };
+            let raw_mic = self.mic_i16[i] as f32 / 32768.0;
+            let ch = i & 1;
+            let hpf = HPF_ALPHA * (self.hpf_prev_out[ch] + raw_mic - self.hpf_prev_in[ch]);
+            self.hpf_prev_in[ch] = raw_mic;
+            self.hpf_prev_out[ch] = hpf;
+            self.mic_f32[i] = hpf;
+            mic_sum_sq += hpf * hpf;
+        }
 
-            let alpha = if target_gain < self.agc_gain {
-                0.35 // Fast attack when voice becomes loud
-            } else {
-                0.08 // Smooth release when boosting distant voice
-            };
-            self.agc_gain += (target_gain - self.agc_gain) * alpha;
-            self.agc_gain
+        // 2. Smooth Noise Gate + Adaptive AGC + Soft-Knee Compressor cho Microphone
+        let rms = (mic_sum_sq / (CHUNK_SAMPLES as f32)).sqrt();
+        let gate_target = if !mic_on || rms < 0.005 {
+            0.08 // Giảm ~22 dB tiếng ồn nền khi im lặng, không cắt cụt đột ngột
         } else {
-            self.agc_gain = 1.0;
             1.0
         };
+        let gate_alpha = if gate_target > self.gate_gain { 0.45 } else { 0.08 };
+        self.gate_gain += (gate_target - self.gate_gain) * gate_alpha;
 
-        let effective_mic_gain = mic_gain * agc_factor;
+        let agc_factor = if mic_on && far_field && rms > 0.006 {
+            let target_agc = (0.18 / rms).clamp(1.0, 3.2);
+            let a = if target_agc < self.agc_gain { 0.35 } else { 0.08 };
+            self.agc_gain += (target_agc - self.agc_gain) * a;
+            self.agc_gain
+        } else {
+            self.agc_gain += (1.0 - self.agc_gain) * 0.1;
+            self.agc_gain
+        };
+
+        // Compressor (Threshold -16 dBFS = 0.16, Ratio 3:1) làm giọng nói dày và đều
+        let pre_comp_rms = rms * target_mic_gain * agc_factor;
+        let comp_target = if pre_comp_rms > 0.16 {
+            let over = pre_comp_rms - 0.16;
+            let compressed = 0.16 + over / 3.0;
+            (compressed / pre_comp_rms).clamp(0.35, 1.0)
+        } else {
+            1.0
+        };
+        let comp_alpha = if comp_target < self.comp_gain { 0.40 } else { 0.12 };
+        self.comp_gain += (comp_target - self.comp_gain) * comp_alpha;
+
+        // 3. Gain Smoothing (tránh tiếng click/pop khi người dùng kéo thanh trượt) & Mix Float32
+        let sys_step = (target_sys_gain - self.smooth_sys_gain) / (CHUNK_SAMPLES as f32);
+        let eff_mic_target = target_mic_gain * self.gate_gain * agc_factor * self.comp_gain;
+        let mic_step = (eff_mic_target - self.smooth_mic_gain) / (CHUNK_SAMPLES as f32);
 
         let mut out_bytes = Vec::with_capacity(CHUNK_SAMPLES * 2);
         for i in 0..CHUNK_SAMPLES {
-            let sys_sample = (self.sys_buf[i] as f32 / 32768.0) * sys_gain;
-            let mic_sample = soft_limit((self.mic_buf[i] as f32 / 32768.0) * effective_mic_gain);
-            let mixed = soft_limit(sys_sample + mic_sample);
+            self.smooth_sys_gain += sys_step;
+            self.smooth_mic_gain += mic_step;
+
+            let sys_s = self.sys_f32[i] * self.smooth_sys_gain;
+            let mic_s = self.mic_f32[i] * self.smooth_mic_gain;
+            let mixed = soft_limit(sys_s + mic_s);
             let sample_i16 = (mixed * 32767.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
             out_bytes.extend_from_slice(&sample_i16.to_le_bytes());
         }
@@ -165,7 +208,7 @@ impl AudioMixer {
     }
 }
 
-/// Transparent soft-knee limiter to prevent harsh digital clipping at high microphone boost.
+/// Master soft-knee limiter preventing harsh digital clipping in Float32 domain.
 #[inline]
 fn soft_limit(x: f32) -> f32 {
     let ax = x.abs();

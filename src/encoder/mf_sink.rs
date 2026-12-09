@@ -248,7 +248,11 @@ impl MfMp4Sink {
                 let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &q_val);
             }
 
-            // 3. Audio Output (AAC 48kHz Stereo 128kbps)
+            // 3. Audio Output (AAC 48kHz Stereo 192kbps cho Auto/High, 128kbps cho Compact)
+            let audio_avg_bytes = match quality {
+                QualityPreset::Compact => 16_000,
+                QualityPreset::Auto | QualityPreset::High => 24_000,
+            };
             let audio_out: IMFMediaType = MFCreateMediaType()
                 .map_err(|e| format!("Create audio_out MediaType failed: {}", e))?;
             audio_out
@@ -267,7 +271,7 @@ impl MfMp4Sink {
                 .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
                 .map_err(|e| format!("Set audio sample rate failed: {}", e))?;
             audio_out
-                .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16_000)
+                .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio_avg_bytes)
                 .map_err(|e| format!("Set AAC bitrate failed: {}", e))?;
 
             let audio_stream_index = writer
